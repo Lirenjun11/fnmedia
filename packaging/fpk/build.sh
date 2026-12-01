@@ -36,6 +36,9 @@ EXCLUDES=(
     --exclude='node_modules/' --exclude='web/' --exclude='tests/'
     --exclude='packaging/' --exclude='.github/'
     --exclude='*.fpk' --exclude='.DS_Store'
+    # 根目录的 .py / .js 是本地调试用的片源源文件（如 电影先生.py），
+    # 按「零内置源」原则一律不进包；运行时需要的代码都在 proxy/ 下。
+    --exclude='/*.py' --exclude='/*.js'
 )
 [ "${SLIM}" -eq 1 ] && EXCLUDES+=(--exclude='wheelhouse/')
 
