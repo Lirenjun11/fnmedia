@@ -931,11 +931,16 @@ async def _expand_deferred(request: Request, brief: dict) -> dict:
     if not pend:
         return brief
     # 无权/已停用的来源不必回源：补进来也会被 acl.filter_brief 裁掉。
-    pend = [d for d in pend if acl.provider_allowed(str(d.get("provider")))]
-    if not pend:
-        out = dict(brief)
-        out["deferred"] = []
-        return out
+    # 但**不能因此把 deferred 清空**——同一个 store 是进程级共享的，别的
+    # 账号（或同一账号后来补了授权）再打开这张卡时还得有机会补线。以前这里
+    # 直接返回 deferred=[]，一旦被写回 store，这个来源就永远从换线菜单里没了。
+    allowed: list[dict] = []
+    skipped: list[dict] = []
+    for d in pend:
+        (allowed if acl.provider_allowed(str(d.get("provider"))) else skipped).append(d)
+    if not allowed:
+        return brief
+    pend = allowed
 
     async def one(item: dict):
         try:
@@ -950,8 +955,10 @@ async def _expand_deferred(request: Request, brief: dict) -> dict:
     lines = dict(brief.get("lines") or {})
     mapping = dict(brief.get("line_sources") or {})
     added = 0
+    left: list[dict] = [dict(d) for d in skipped]
     for item, got in results:
         prefix = str(item.get("provider_name") or item.get("provider"))
+        produced = 0
         for name, eps in (got or {}).items():
             if not eps:
                 continue
@@ -962,7 +969,12 @@ async def _expand_deferred(request: Request, brief: dict) -> dict:
                 n += 1
             lines[key] = eps
             mapping[key] = str(item.get("provider"))
-            added += 1
+            produced += 1
+        if produced:
+            added += produced
+        else:
+            # 这个来源这次没补到（超时/源站限流）：留在 deferred，下次再试。
+            left.append(dict(item))
     if not added:
         # 一个都没补到（源站超时）：保留 deferred，下次打开详情再试。
         return brief
@@ -976,7 +988,7 @@ async def _expand_deferred(request: Request, brief: dict) -> dict:
     if not out.get("primary_ext") or out["line_names"][0] in (brief.get("line_names") or []):
         out["primary_ext"] = ("mp4" if ".mp4" in str(first.get("url") or "").lower()
                               else "m3u8")
-    out["deferred"] = []
+    out["deferred"] = left
     try:
         request.app.state.store.put_brief(out)
     except Exception as exc:  # noqa: BLE001 - 写回失败不影响本次请求

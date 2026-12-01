@@ -18,6 +18,7 @@ import config
 import drpy
 import hongguo
 import pysrc
+import runtime
 
 _MEDIA = re.compile(r"\.(m3u8|mp4|flv|mkv|ts)(\?|$)", re.I)
 _UA = "Mozilla/5.0 (compatible; fnmedia-ext/0.1)"
@@ -383,6 +384,40 @@ RICH_MAX = 96
 # 多源结果只缓存几秒，用于吸收 App 重复请求；用户稍后重搜必须重新聚合，
 # 否则慢源/失败源缺失的那份结果会被反复展示。
 _MULTI_CACHE_TTL = 5.0
+# 「慢源」= Python 源（起子进程 + 源站联网）和 drpy 源（自己抓页面）。
+# 实测同一关键词 0.8~3.7 秒波动极大，按 CMS 源的 2 秒预算掐会时不时整轮
+# 缺席——合并卡里少了这个来源的线路，用户看到的就是「同名影片没有某源」。
+_SLOW_BUDGET = 4.0
+# 慢源搜索结果按「源 + 关键词」缓存十分钟：回退重搜很常见，不必每次都等。
+_SLOW_TTL = 600.0
+_SLOW_MAX = 120
+_SLOW_CACHE: dict[tuple[str, str], tuple[float, list[OnlineTitle]]] = {}
+
+
+def _slow_source(source: dict | None) -> bool:
+    """这条源是不是「慢源」：搜索要起子进程或自己抓页面。"""
+    return pysrc.enabled(source) or drpy.enabled(source)
+
+
+async def _search_one_source(client: httpx.AsyncClient, source: dict,
+                             keyword: str, timeout: float) -> list[OnlineTitle]:
+    """单源搜索；慢源额外按「源 + 关键词」缓存十分钟。
+
+    慢源一次要 1~4 秒，用户回退或重复搜同一个词很常见：不缓存的话每次都
+    重吃一遍延迟，而且经常卡在预算边缘被掐掉，合并卡上就少这个来源。
+    """
+    if not _slow_source(source):
+        return await search_source(client, source, keyword, timeout=timeout)
+    key = (str(source.get("id") or ""), keyword)
+    hit = _SLOW_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < _SLOW_TTL:
+        return list(hit[1])
+    rows = await search_source(client, source, keyword, timeout=timeout)
+    if rows:
+        _SLOW_CACHE[key] = (time.monotonic(), list(rows))
+        while len(_SLOW_CACHE) > _SLOW_MAX:
+            _SLOW_CACHE.pop(next(iter(_SLOW_CACHE)), None)
+    return rows
 
 
 async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: str,
@@ -409,15 +444,25 @@ async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: st
         # 根本轮不到，表现就是「启用的源越多，结果越不全」。
         sem = asyncio.Semaphore(min(max(concurrency, 8), 12, len(sources)))
         loop = asyncio.get_running_loop()
-        # 总预算最多 8 秒：手机端 10 秒左右就会放弃请求，等再久也只会变成
-        # nginx 里的 499（用户看到「搜索失败」），不如按预算把已有结果给出去。
-        deadline = loop.time() + max(0.5, min(timeout, SEARCH_HARD_LIMIT))
         # 单源预算：按配置比例给，但必须留出余量。CMS 源正常 1~3 秒，
         # 掐太紧（以前是 2 秒封顶）会把主力源切掉，搜索只剩零星几条。
         per_source = min(max(1.5, timeout * 0.8), SEARCH_HARD_LIMIT)
+        # 慢源（Python / drpy）单独给宽预算：它们本来就要起子进程或抓页面，
+        # 用 CMS 源的预算掐等于「有这部片也搜不到」。慢源在场的这次搜索，
+        # 总预算也要跟着放宽，否则循环先 break，慢源的结果照样拿不到。
+        slow_budget = min(max(per_source, _SLOW_BUDGET), SEARCH_HARD_LIMIT)
+        has_slow = any(_slow_source(s) for s in sources)
+        budget = min(timeout, SEARCH_HARD_LIMIT)
+        if has_slow:
+            budget = max(budget, min(slow_budget + 0.3, SEARCH_HARD_LIMIT))
+        # 总预算最多 8 秒：手机端 10 秒左右就会放弃请求，等再久也只会变成
+        # nginx 里的 499（用户看到「搜索失败」），不如按预算把已有结果给出去。
+        deadline = loop.time() + max(0.5, budget)
         completed = True
+        slow_miss: list[str] = []
 
         async def one(src):
+            limit = slow_budget if _slow_source(src) else per_source
             async with sem:
                 try:
                     # drpy / 红果的搜索自己连着打多页，不吃上面这个 timeout；
@@ -425,9 +470,11 @@ async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: st
                     # 手机端会先超时断开（nginx 里是一串 499），用户看到
                     # 「搜索失败」。这里统一按单源预算硬断。
                     return await asyncio.wait_for(
-                        search_source(client, src, keyword, timeout=per_source),
-                        timeout=per_source + 0.5)
+                        _search_one_source(client, src, keyword, limit),
+                        timeout=limit + 0.5)
                 except Exception:  # noqa: BLE001 - 单源超时/失败不影响其它源
+                    if _slow_source(src):
+                        slow_miss.append(str(src.get("name") or src.get("id") or ""))
                     return []
 
         tasks = [asyncio.create_task(one(s)) for s in sources]
@@ -468,6 +515,9 @@ async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: st
             if len(_CACHE) > 200:
                 _CACHE.clear()
             _CACHE[cache_key] = (time.monotonic(), dedup)
+        if slow_miss:
+            runtime.log(f"search slow-src miss: {'/'.join(slow_miss)} "
+                        f"kw={keyword[:12]}")
         return dedup
 
     task = asyncio.create_task(run())
@@ -481,6 +531,7 @@ async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: st
 def clear_cache() -> int:
     n = len(_CACHE)
     _CACHE.clear()
+    _SLOW_CACHE.clear()
     return n
 
 
@@ -556,7 +607,21 @@ class TitleStore:
         old_names = set(old.get("line_names") or [])
         new_names = set(brief.get("line_names") or [])
         if old_names and new_names and new_names <= old_names:
-            return old
+            # 线路没变多，但这次搜索可能挂上了新的「待补来源」（比如上一轮
+            # Python 源被超时掐掉、这一轮补回来了）。只比线路名会把这份
+            # deferred 一起丢掉，那张卡就永远补不上这个来源了。
+            have = {str(v) for v in (old.get("line_sources") or {}).values()}
+            known = [str(d.get("provider")) for d in (old.get("deferred") or [])
+                     if isinstance(d, dict)]
+            extra = [dict(d) for d in (brief.get("deferred") or [])
+                     if isinstance(d, dict)
+                     and str(d.get("provider") or "") not in have
+                     and str(d.get("provider") or "") not in known]
+            if not extra:
+                return old
+            richer = dict(old)
+            richer["deferred"] = list(old.get("deferred") or []) + extra
+            return richer
         return brief
 
     def _register(self, guid: str, brief: dict, acl_on: bool | None = None) -> dict:

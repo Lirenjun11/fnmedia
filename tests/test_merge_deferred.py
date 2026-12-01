@@ -108,13 +108,40 @@ class ExpandDeferredTest(unittest.TestCase):
                          ["线路A", "电影先生：bfzym3u8"])
 
     def test_expand_skips_unauthorized_source(self):
+        """无权源不回源，但 deferred 要留着：store 是进程级共享的。
+
+        以前这里顺手把 deferred 清空，只要一次无身份的请求（或授权稍后才
+        补上）走过详情页，这个来源就永久从换线菜单里消失了。
+        """
         store = cms.TitleStore()
         with patch.object(appmod, "_source_lines", new=None), \
                 patch.object(appmod.acl, "provider_allowed", return_value=False):
             out = asyncio.run(appmod._expand_deferred(
                 self._request(store), self._brief()))
         self.assertEqual(out["line_names"], ["线路A"])
-        self.assertEqual(out["deferred"], [])
+        self.assertEqual([d["provider"] for d in out["deferred"]], ["py_x"])
+
+    def test_expand_keeps_failed_source_while_adding_others(self):
+        """一个来源补到、另一个超时：补到的并进来，超时的留在 deferred。"""
+        store = cms.TitleStore()
+        brief = self._brief(deferred=[
+            {"provider": "py_x", "vod_id": "77", "provider_name": "电影先生"},
+            {"provider": "py_y", "vod_id": "88", "provider_name": "另一个源"},
+        ])
+
+        async def fake_lines(request, provider, vod_id):
+            if provider == "py_y":
+                raise TimeoutError("slow")
+            return {"bfzym3u8": [{"title": "第1集",
+                                  "url": "https://p.invalid/1.m3u8",
+                                  "direct": True, "headers": {}}]}
+
+        with patch.object(appmod, "_source_lines", new=fake_lines), \
+                patch.object(appmod.acl, "provider_allowed", return_value=True):
+            out = asyncio.run(appmod._expand_deferred(
+                self._request(store), dict(brief)))
+        self.assertEqual(out["line_names"], ["线路A", "电影先生：bfzym3u8"])
+        self.assertEqual([d["provider"] for d in out["deferred"]], ["py_y"])
 
     def test_expand_keeps_deferred_when_source_times_out(self):
         store = cms.TitleStore()
@@ -128,6 +155,40 @@ class ExpandDeferredTest(unittest.TestCase):
                 self._request(store), self._brief()))
         self.assertEqual(out["line_names"], ["线路A"])
         self.assertEqual([d["provider"] for d in out["deferred"]], ["py_x"])
+
+
+class KeepRicherTest(unittest.TestCase):
+    """store 里已存在的卡遇到「线路没变多但多了 deferred」的新搜索结果。"""
+
+    def test_new_deferred_is_kept(self):
+        import fake
+        store = cms.TitleStore()
+        guid = "g" * 32
+        store._register(guid, fake.brief_of(_ready("s_a", "本地", "线路A"), guid),
+                        False)
+        again = fake.brief_of(_ready("s_a", "本地", "线路A"), guid)
+        again["deferred"] = [{"provider": "py_x", "vod_id": "77",
+                              "provider_name": "电影先生"}]
+        out = store._keep_richer(guid, again, True)
+        # 线路名没变，但这一轮 Python 源搜到了：deferred 必须留下来，
+        # 否则这张卡永远补不出「电影先生：…」那条线。
+        self.assertEqual([d["provider"] for d in out["deferred"]], ["py_x"])
+
+    def test_already_expanded_source_is_not_resurrected(self):
+        import fake
+        store = cms.TitleStore()
+        guid = "g" * 32
+        card = _ready("s_a", "本地", "线路A")
+        card.lines["电影先生：bfzym3u8"] = [_ep("https://p.invalid/1.m3u8")]
+        card.line_sources = {"线路A": "s_a", "电影先生：bfzym3u8": "py_x"}
+        store._register(guid, fake.brief_of(card, guid), False)
+        again = fake.brief_of(_ready("s_a", "本地", "线路A"), guid)
+        again["deferred"] = [{"provider": "py_x", "vod_id": "77",
+                              "provider_name": "电影先生"}]
+        out = store._keep_richer(guid, again, True)
+        # 这条来源的线路已经在卡上：不能再挂回 deferred，否则详情页会重复
+        # 补一条「电影先生：bfzym3u8·2」。
+        self.assertEqual(out["deferred"], [])
 
 
 class PlayLineProviderTest(unittest.TestCase):

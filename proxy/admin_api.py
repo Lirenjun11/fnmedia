@@ -59,9 +59,9 @@ async def body_json(request: Request) -> dict:
 def _version() -> str:
     try:
         version_file = Path(__file__).resolve().parent.parent / "VERSION"
-        return version_file.read_text(encoding="utf-8").strip() or "0.0.2.22"
+        return version_file.read_text(encoding="utf-8").strip() or "0.0.2.23"
     except OSError:
-        return "0.0.2.22"
+        return "0.0.2.23"
 
 
 def _public_config() -> dict:
