@@ -26,7 +26,6 @@ import charts
 import cms
 import config
 import fake
-import hongguo
 import playstate
 import runtime
 import tmdb
@@ -831,9 +830,11 @@ async def detail(store: cms.TitleStore, client, guid: str) -> dict | None:
     # 否则详情页会把别的账号才有的线路/源名暴露出来。
     brief = acl.filter_brief(await ensure_bound(store, client, guid))
     if brief and not brief.get("lines"):
-        # 红果类绑定只有标题没有分集，详情前补一次 /api/detail。
+        # 绑定可能已被卸成 stub（store 只给最近 RICH_MAX 条留完整分集，
+        # 重启后从浏览缓存恢复的也只有元数据）：详情前按来源补一次分集，
+        # 否则这里直接落到「暂无片源」，而实际是能播的。
         try:
-            brief = await hongguo.ensure_lines(client, store, brief) or brief
+            brief = await cms.fill_lines(client, store, brief) or brief
         except Exception:  # noqa: BLE001 - 补失败仍走「暂无片源」分支
             pass
     if not brief:

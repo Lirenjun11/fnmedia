@@ -105,6 +105,34 @@ def remember(briefs: list[dict]) -> None:
         _write()
 
 
+def ensure(store, guid: str) -> bool:
+    """按 guid 从落盘缓存补回**一条**条目（内存被淘汰/服务刚重启时）。
+
+    ``restore`` 只在启动时整批恢复；用户翻得多了，store 的容量淘汰会把
+    之前搜索到的卡挤掉，客户端缓存的列表再点开就反查不到 brief，详情/
+    起播会落回官方透传（客户端显示「该影片已被移除或不存在」）。这里按需
+    补一条，只补元数据（lines 为空），分集由详情/起播入口回源补齐。
+    """
+    guid = str(guid or "")
+    if not guid or store.get(guid):
+        return False
+    with _LOCK:
+        _load()
+        rec = _items.get(guid)
+        if not isinstance(rec, dict):
+            return False
+        brief = rec.get("brief")
+        if not isinstance(brief, dict):
+            _items.pop(guid, None)
+            return False
+        if (time.time() - float(rec.get("ts") or 0) > _TTL
+                or not config.source_live(brief.get("provider"))):
+            _items.pop(guid, None)
+            return False
+    store.put_brief(dict(brief))
+    return True
+
+
 def restore(store) -> int:
     """启动时恢复条目元数据；源已禁用或过期的直接丢弃。
 

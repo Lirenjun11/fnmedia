@@ -790,7 +790,17 @@ def _brief(store: cms.TitleStore, guid: str, enforce: bool = True) -> dict | Non
 
     ``enforce=False`` 只给媒体分片链路用（播放器可能不带登录凭证）。
     """
-    return acl.filter_brief(store.get(guid), enforce=enforce)
+    raw = store.get(guid)
+    if raw is None:
+        # 内存条目被容量淘汰（翻得多了 store 会丢老条目）或服务刚重启：
+        # 按落盘浏览缓存补回一条元数据，详情/起播再回源补分集。不补的话
+        # 客户端缓存列表里的老卡一点开就透传官方，报「已被移除或不存在」。
+        try:
+            if briefcache.ensure(store, guid):
+                raw = store.get(guid)
+        except Exception as exc:  # noqa: BLE001 - 缓存补回失败按未命中处理
+            runtime.log(f"briefcache ensure failed: {type(exc).__name__}")
+    return acl.filter_brief(raw, enforce=enforce)
 
 
 def _prewarm_search(request: Request, briefs: list[dict],
@@ -848,34 +858,11 @@ async def _fill_primary(request: Request, brief: dict) -> dict:
     """只补卡片主来源自己的线路（drpy / Python / 红果 / CMS）。"""
     if brief.get("lines"):
         return brief
-    source = hongguo.find_source(str(brief.get("provider") or ""))
-    if hongguo.enabled(source):
-        try:
-            updated = await hongguo.ensure_lines(
-                request.app.state.src, request.app.state.store, brief)
-        except Exception as exc:  # noqa: BLE001 - 补失败保留原条目
-            runtime.log(f"hongguo ensure error: {type(exc).__name__}")
-            return brief
-        return updated or brief
-    source = pysrc.find_source(str(brief.get("provider") or ""))
-    if pysrc.enabled(source):
-        try:
-            updated = await pysrc.ensure_lines(
-                request.app.state.src, request.app.state.store, brief)
-        except Exception as exc:  # noqa: BLE001 - 补失败保留原条目
-            runtime.log(f"pysrc ensure error: {type(exc).__name__}")
-            return brief
-        return updated or brief
-    source = drpy.find_source(str(brief.get("provider") or ""))
-    if not drpy.enabled(source):
-        # CMS 源（bd/bd12 等）：内存吃紧时线路会被卸掉，重启后也要能播。
-        return await cms.ensure_lines(
-            request.app.state.src, request.app.state.store, brief) or brief
     try:
-        updated = await drpy.ensure_lines(
-            request.app.state.src, request.app.state.store, brief)
+        updated = await cms.fill_lines(request.app.state.src,
+                                       request.app.state.store, brief)
     except Exception as exc:  # noqa: BLE001 - 补失败保留原条目
-        runtime.log(f"drpy ensure error: {type(exc).__name__}")
+        runtime.log(f"fill lines error: {type(exc).__name__}")
         return brief
     return updated or brief
 
@@ -1110,13 +1097,75 @@ def _play_ref(store: cms.TitleStore, value: str) -> dict | None:
     return None
 
 
+_REF_MISS: dict[str, float] = {}
+
+
+def _revive_ref(store: cms.TitleStore, values: list[str]) -> dict | None:
+    """瘦身条目的兜底反查（逐集反查表已被释放时）。
+
+    store 只给最近使用的少量条目留完整分集与逐集映射（``RICH_MAX``），其余
+    条目卸成 meta。客户端「继续观看」或播放器续播时只带 media_guid /
+    video_guid / 集 guid，映射没了就一条都反查不出来，play/info 会透传官方，
+    客户端显示「该影片已被移除或不存在」。这里只在常规反查全部落空后，对
+    播放历史/收藏仍引用着的条目（数量有限）重算一遍集 guid；命中后调用方
+    会补线写回 store，映射恢复，不会每次都扫。
+    """
+    want = [v for v in values if v]
+    if not want:
+        return None
+    now = time.monotonic()
+    todo = [v for v in want
+            if now - float(_REF_MISS.get(v) or 0) > 300]
+    if not todo:
+        return None
+    pool = set(todo)
+    try:
+        guids = list(playstate.referenced_guids())
+    except Exception:  # noqa: BLE001 - 历史读取失败不影响主链
+        return None
+    found = None
+    for guid in guids[:64]:
+        brief = store.get(guid)
+        # 富条目本来就能常规反查到，没命中说明问的不是它，不必重算。
+        if not isinstance(brief, dict) or brief.get("lines"):
+            continue
+        try:
+            episodes = max(1, int(brief.get("episodes") or 1))
+        except (TypeError, ValueError):
+            continue
+        for index in range(episodes):
+            eg = fake.episode_guid(guid, index)
+            hit = pool & {eg, fake.ep_media_guid(eg), fake.ep_video_guid(eg)}
+            if not hit or not _brief(store, guid):
+                continue
+            value = next(iter(hit))
+            found = {"guid": guid, "index": index,
+                     "media": fake.ep_media_guid(eg),
+                     "video": fake.ep_video_guid(eg),
+                     "episode": eg if value == eg else ""}
+            break
+        if found:
+            break
+    if found:
+        for value in pool:
+            _REF_MISS.pop(value, None)
+        return found
+    if len(_REF_MISS) > 256:
+        _REF_MISS.clear()
+    for value in pool:
+        _REF_MISS[value] = now
+    return None
+
+
 async def _resolve_play_ref(store: cms.TitleStore, client,
                             body: dict) -> dict | None:
     """按客户端可能使用的字段顺序解析播放引用；未绑定的榜单条目现场绑定。"""
+    values: list[str] = []
     for key in ("media_guid", "video_guid", "item_guid", "guid"):
         value = str(body.get(key) or "")
         if not value:
             continue
+        values.append(value)
         ref = _play_ref(store, value)
         if ref:
             return ref
@@ -1124,7 +1173,9 @@ async def _resolve_play_ref(store: cms.TitleStore, client,
             ref = _play_ref(store, value)
             if ref:
                 return ref
-    return None
+    # 常规反查全落空：条目可能已被卸成 stub（逐集反查表释放），
+    # 用播放历史重算一次，别让「继续观看」直接透传官方报「已被移除」。
+    return _revive_ref(store, values)
 
 
 async def _media_target(request: Request, mg: str, enforce: bool = True):

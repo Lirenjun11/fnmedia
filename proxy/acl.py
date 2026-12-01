@@ -658,10 +658,20 @@ def filter_brief(brief: dict | None, enforce: bool = True) -> dict | None:
         mapping = {}
     lines = brief.get("lines") or {}
     names = [str(n) for n in (brief.get("line_names") or []) if n]
-    if not lines and not names:
-        # 「只有标题、还没有分集」的条目：红果等源要再查一次详情才有线路。
-        # 这里判成无可用线路会让详情/起播落回官方透传（客户端看到
-        # 「该影片已被移除」），所以只校验来源本身，线路留给详情补齐。
+    if not names and lines:
+        # 脏数据兜底：有分集表却没有线路名时，按分集表的键走校验，
+        # 否则会出现「有线路但一条都留不下来」。
+        names = [str(k) for k in lines]
+    if not any(lines.values()):
+        # 这里有两类条目：
+        #   1) 只有标题、还没查过分集（搜索卡、红果/JS 源的列表卡）；
+        #   2) 分集地址被卸掉了（store 的 LRU 瘦身，或落盘浏览缓存只留
+        #      元数据），但 ``line_names`` 还在。
+        # 两类都不是「没有片源」：详情/起播入口会按 vod_id 现补一次
+        # （``_online_brief``）。以前只判 ``not lines and not names``，
+        # 第 2 类因为留着 line_names 会掉进下面的逐条线路校验，一条都取
+        # 不到值 → 整条判成 None → 详情落回官方透传，客户端显示
+        # 「该影片已被移除或不存在」。所以这里一律只校验来源本身。
         src = str(brief.get("provider") or "")
         if not config.source_live(src):
             return None

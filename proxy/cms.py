@@ -330,6 +330,31 @@ async def ensure_lines(client: httpx.AsyncClient, store,
     return updated
 
 
+async def fill_lines(client: httpx.AsyncClient, store,
+                     brief: dict | None) -> dict | None:
+    """按条目自己的来源补一次分集地址（红果 / JS / Python / CMS 统一入口）。
+
+    条目可能只是一条 stub：``lines`` 被卸掉了（store 只给最近 ``RICH_MAX``
+    条留完整分集，浏览缓存也只落元数据），但标题、线路名、vod_id 都在。
+    详情/起播拿到的 stub 必须先回源补一次分集，否则要么判成「没有片源」，
+    要么把整条判死（客户端显示「该影片已被移除或不存在」）。补不到返回
+    None，调用方保留原条目。
+    """
+    if not brief or brief.get("lines"):
+        return None
+    pid = str(brief.get("provider") or "")
+    source = hongguo.find_source(pid)
+    if hongguo.enabled(source):
+        return await hongguo.ensure_lines(client, store, brief)
+    source = pysrc.find_source(pid)
+    if pysrc.enabled(source):
+        return await pysrc.ensure_lines(client, store, brief)
+    source = drpy.find_source(pid)
+    if drpy.enabled(source):
+        return await drpy.ensure_lines(client, store, brief)
+    # CMS 源（bd/bd12 等）：内存吃紧时线路会被卸掉，重启后也要能播。
+    return await ensure_lines(client, store, brief)
+
 
 async def search_source(client: httpx.AsyncClient, source: dict,
                         keyword: str, timeout: float) -> list[OnlineTitle]:
@@ -550,7 +575,7 @@ class TitleStore:
         self._rich: OrderedDict[str, None] = OrderedDict()
 
     def _unrich(self, guid: str) -> None:
-        """把条目卸成元数据 stub，释放它的分集地址与反查映射。"""
+        """把条目卸成元数据 stub，释放它的分集地址与逐集反查映射。"""
         brief = self._items.get(guid)
         self._rich.pop(guid, None)
         if not isinstance(brief, dict) or not brief.get("lines"):
@@ -561,6 +586,10 @@ class TitleStore:
             self._episode.pop(eg, None)
             self._media.pop(ep_media_guid(eg), None)
             self._media.pop(ep_video_guid(eg), None)
+        # 剧/片级的 media/video 映射必须留着（每条只有 2 项）：客户端从
+        # 「继续观看」或播放器续播时只带 media_guid，映射被一起卸掉就反查
+        # 不到条目，play/info 直接透传官方，客户端报「影片已被移除」。
+        # 内存大头是逐集映射（一部剧 242 集 × 3 项），只卸这一层就够。
         slim = dict(brief)
         slim["lines"] = {}
         self._items[guid] = slim
