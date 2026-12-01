@@ -5,7 +5,7 @@
 列表 / 详情 / 搜索 / 播放」。本项目不跑 Node、也不内嵌 JS 引擎：只把 ``rule``
 这个**对象字面量**解析成 Python dict，然后用 selectolax 执行里面的选择器。
 
-支持的键（两个随源文件已实测通过：dbku.js / 6v影视.js）：
+支持的键（两个 MacCMS / 磁力站单文件源已实测通过）：
 
 ``host`` / ``headers`` / ``timeout``
     站点根地址与请求头。
