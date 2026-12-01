@@ -1120,11 +1120,14 @@ def _revive_ref(store: cms.TitleStore, values: list[str]) -> dict | None:
         return None
     pool = set(todo)
     try:
-        guids = list(playstate.referenced_guids())
+        # 按活跃时间倒序：正在续播的那条一定在最前面，不受观看记录
+        # 条数影响（``referenced_guids`` 是 set，顺序随机，切掉尾部
+        # 可能正好丢掉要找的条目）。
+        guids = playstate.recent_guids(200)
     except Exception:  # noqa: BLE001 - 历史读取失败不影响主链
         return None
     found = None
-    for guid in guids[:64]:
+    for guid in guids:
         brief = store.get(guid)
         # 富条目本来就能常规反查到，没命中说明问的不是它，不必重算。
         if not isinstance(brief, dict) or brief.get("lines"):

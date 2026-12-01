@@ -6,6 +6,7 @@ lines，``acl.filter_brief`` 以前会掉进逐条线路校验、一条都取不
 整条判 None → 详情/起播落回官方透传，客户端显示「该影片已被移除或不存在」。
 """
 import _bootstrap
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -139,6 +140,24 @@ class UnrichTest(_ConfigMixin, unittest.TestCase):
         self.assertIsNone(appmod._revive_ref(store, ["f" * 32]))
         self.assertIn("f" * 32, appmod._REF_MISS)
         self.assertIsNone(appmod._revive_ref(store, ["f" * 32]))
+        appmod._REF_MISS.clear()
+
+    def test_revive_ref_finds_newest_entry_among_many(self):
+        """观看记录很多时也要按“最近看的”优先，不能随机切掉正在播的那条。
+
+        兜底反查只能遍历候选条目，以前是 ``list(referenced_guids())[:64]``
+        —— set 的顺序随哈希随机，记录一多就可能把目标条目排除在外，表现为
+        续播偶发解析不出来（CI 上还因此偶发失败）。
+        """
+        store, guid = self._slim()
+        clock = itertools.count(1_000_000)
+        with patch.object(playstate.time, "time", side_effect=lambda: next(clock)):
+            for i in range(70):
+                playstate.set_watched(f"old-{i:03d}", "")
+            playstate.set_watched(guid, fake.episode_guid(guid, 0))
+        self.assertEqual(playstate.recent_guids(3)[0], guid)
+        mg = fake.ep_media_guid(fake.episode_guid(guid, 0))
+        self.assertIsNotNone(appmod._revive_ref(store, [mg]))
         appmod._REF_MISS.clear()
 
 

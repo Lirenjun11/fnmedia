@@ -128,6 +128,43 @@ def referenced_guids() -> set:
         return out
 
 
+def _entry_ts(raw) -> int:
+    """把各种历史记录格式（dict / 旧版纯时间戳）统一成整数时间戳。"""
+    if isinstance(raw, dict):
+        for key in ("at", "updated_at", "ts"):
+            try:
+                return int(raw.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+        return 0
+    try:
+        return int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def recent_guids(limit: int = 200) -> list:
+    """按最后活跃时间倒序返回仍被引用的 guid。
+
+    「续播兜底反查」要按 guid 重算逐集标识，只能遍历候选条目；而
+    ``referenced_guids()`` 返回的是 set（顺序随哈希随机）。以前直接
+    ``list(...)[:64]``，观看记录一多就可能把真正在播的那条排除在外，
+    表现为续播/继续观看偶发解析不出来。这里改成按活跃时间倒序，
+    最近看过的排在最前。
+    """
+    load()
+    scored: dict = {}
+    with _lock:
+        for bucket in _users.values():
+            for name in ("favorites", "watched", "history"):
+                for guid, raw in (bucket[name] or {}).items():
+                    ts = _entry_ts(raw)
+                    if ts > scored.get(guid, -1):
+                        scored[guid] = ts
+    ordered = sorted(scored.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [g for g, _ in ordered[:max(1, int(limit))]]
+
+
 def snapshot() -> dict:
     with _lock:
         return {
