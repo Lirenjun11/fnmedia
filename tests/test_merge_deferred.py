@@ -1,0 +1,177 @@
+"""同名跨源合并：不带分集的源（drpy / Python / 红果）不能各自掉队。
+
+老逻辑只合并「搜索结果自带分集」的源（CMS），其余源被踢出去单独成卡，
+用户开了「跨源聚合搜索」仍看到一堆同名卡。现在它们挂进合并卡的
+``deferred``，详情/起播时再补线路，名字带「源名称：线路名」。
+"""
+import _bootstrap
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import app as appmod
+import cms
+
+
+def _ep(url="http://a.invalid/1.m3u8"):
+    return cms.Episode("第1集", url)
+
+
+def _ready(provider, name, line, title="同名剧"):
+    return cms.OnlineTitle(provider=provider, provider_name=name, vod_id="1",
+                           title=title, type_name="电视剧",
+                           lines={line: [_ep(f"http://{provider}.invalid/1.m3u8")]})
+
+
+def _pending(provider, name, vod_id="2", title="同名剧"):
+    return cms.OnlineTitle(provider=provider, provider_name=name,
+                           vod_id=vod_id, title=title, type_name="短剧")
+
+
+class MergeDeferredTest(unittest.TestCase):
+    def test_pending_source_joins_merged_card(self):
+        """CMS 卡 + Python 源卡同名：合并成一张，Python 源挂在 deferred。"""
+        merged = cms.merge_titles([
+            _ready("s_a", "本地", "线路A"),
+            _pending("py_x", "电影先生", "77"),
+        ])
+        self.assertEqual(len(merged), 1)
+        card = merged[0]
+        self.assertEqual(card.provider, "s_a")
+        self.assertEqual(list(card.lines), ["线路A"])
+        self.assertEqual(card.deferred,
+                         [{"provider": "py_x", "vod_id": "77",
+                           "provider_name": "电影先生"}])
+
+    def test_all_pending_sources_still_merge(self):
+        """两边都没有分集（Python + drpy）也要合并，主卡按 provider 定序。"""
+        merged = cms.merge_titles([
+            _pending("py_x", "电影先生", "77"),
+            _pending("js_y", "6v"),
+        ])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].provider, "js_y")
+        self.assertEqual([d["provider"] for d in merged[0].deferred], ["py_x"])
+
+    def test_brief_carries_deferred(self):
+        import fake
+        card = cms.merge_titles([_ready("s_a", "本地", "线路A"),
+                                 _pending("py_x", "电影先生", "77")])[0]
+        brief = fake.brief_of(card, "g" * 32)
+        self.assertEqual(brief["deferred"][0]["provider"], "py_x")
+        self.assertEqual(brief["line_sources"], {"线路A": "s_a"})
+
+
+class ExpandDeferredTest(unittest.TestCase):
+    def _request(self, store):
+        return SimpleNamespace(app=SimpleNamespace(
+            state=SimpleNamespace(store=store, src=None)))
+
+    def _brief(self, **kw):
+        brief = {
+            "guid": "g" * 32, "provider": "s_a", "provider_name": "本地",
+            "vod_id": "1", "title": "同名剧",
+            "lines": {"线路A": [{"title": "第1集",
+                                 "url": "http://a.invalid/1.m3u8",
+                                 "direct": True, "headers": {}}]},
+            "line_names": ["线路A"], "line_sources": {"线路A": "s_a"},
+            "episodes": 1, "is_tv": False, "primary_ext": "m3u8",
+            "deferred": [{"provider": "py_x", "vod_id": "77",
+                          "provider_name": "电影先生"}],
+        }
+        brief.update(kw)
+        return brief
+
+    def test_expand_appends_prefixed_lines_and_writes_back(self):
+        store = cms.TitleStore()
+        brief = self._brief()
+        store.put_brief(brief)
+
+        async def fake_lines(request, provider, vod_id):
+            self.assertEqual((provider, vod_id), ("py_x", "77"))
+            return {"bfzym3u8": [{"title": "第1集",
+                                  "url": "https://p.invalid/1.m3u8",
+                                  "direct": True, "headers": {}}]}
+
+        with patch.object(appmod, "_source_lines", new=fake_lines), \
+                patch.object(appmod.acl, "provider_allowed", return_value=True):
+            out = asyncio.run(appmod._expand_deferred(
+                self._request(store), dict(brief)))
+
+        self.assertEqual(out["line_names"], ["线路A", "电影先生：bfzym3u8"])
+        self.assertEqual(out["line_sources"]["电影先生：bfzym3u8"], "py_x")
+        self.assertEqual(out["deferred"], [])
+        self.assertEqual(out["episodes"], 1)
+        # 写回 store：下次打开不再回源
+        self.assertEqual(store.get("g" * 32)["line_names"],
+                         ["线路A", "电影先生：bfzym3u8"])
+
+    def test_expand_skips_unauthorized_source(self):
+        store = cms.TitleStore()
+        with patch.object(appmod, "_source_lines", new=None), \
+                patch.object(appmod.acl, "provider_allowed", return_value=False):
+            out = asyncio.run(appmod._expand_deferred(
+                self._request(store), self._brief()))
+        self.assertEqual(out["line_names"], ["线路A"])
+        self.assertEqual(out["deferred"], [])
+
+    def test_expand_keeps_deferred_when_source_times_out(self):
+        store = cms.TitleStore()
+
+        async def boom(request, provider, vod_id):
+            raise TimeoutError("slow")
+
+        with patch.object(appmod, "_source_lines", new=boom), \
+                patch.object(appmod.acl, "provider_allowed", return_value=True):
+            out = asyncio.run(appmod._expand_deferred(
+                self._request(store), self._brief()))
+        self.assertEqual(out["line_names"], ["线路A"])
+        self.assertEqual([d["provider"] for d in out["deferred"]], ["py_x"])
+
+
+class PlayLineProviderTest(unittest.TestCase):
+    def test_play_url_resolves_with_line_provider(self):
+        """合并卡的第二条线路来自 Python 源：解析要用那条线路自己的源。"""
+        calls = []
+
+        async def fake_play(source, text, flag=""):
+            calls.append((source.get("id"), text))
+            return "https://cdn.invalid/real.m3u8"
+
+        brief = {
+            "guid": "g" * 32, "provider": "s_a", "provider_name": "本地",
+            "vod_id": "1", "title": "同名剧",
+            "lines": {"线路A": [{"title": "第1集",
+                                 "url": "http://a.invalid/1.m3u8"}],
+                      "电影先生：bfzym3u8": [{"title": "第1集",
+                                              "url": "https://silidm.invalid/play/1-1-1.html"}]},
+            "line_names": ["线路A", "电影先生：bfzym3u8"],
+            "line_sources": {"线路A": "s_a", "电影先生：bfzym3u8": "py_x"},
+            "episodes": 1, "is_tv": False,
+        }
+        store = cms.TitleStore()
+        store.put_brief(brief)
+        request = SimpleNamespace(app=SimpleNamespace(
+            state=SimpleNamespace(store=store, src=None)))
+
+        def find_source(pid):
+            return {"id": pid, "kind": "py"} if pid == "py_x" else None
+
+        with patch.object(appmod.pysrc, "find_source", side_effect=find_source), \
+                patch.object(appmod.pysrc, "enabled",
+                             side_effect=lambda s: bool(s)), \
+                patch.object(appmod.pysrc, "play", new=fake_play):
+            got = asyncio.run(appmod._drpy_play_url(
+                request, store.get("g" * 32), 1, 0,
+                "https://silidm.invalid/play/1-1-1.html"))
+
+        self.assertEqual(got, "https://cdn.invalid/real.m3u8")
+        self.assertEqual(calls, [("py_x", "https://silidm.invalid/play/1-1-1.html")])
+        # 直链写回 brief，后续 preset/main 直接命中
+        self.assertEqual(store.get("g" * 32)["lines"]["电影先生：bfzym3u8"][0]["url"],
+                         "https://cdn.invalid/real.m3u8")
+
+
+if __name__ == "__main__":
+    unittest.main()

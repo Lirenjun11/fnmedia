@@ -194,6 +194,9 @@ def brief_of(t: cms.OnlineTitle, guid: str) -> dict:
         "director": t.director, "updated": t.updated, "lines": lines,
         "is_tv": cms.is_tv(t), "episodes": cms.episode_count(t),
         "line_names": names, "line_sources": line_sources,
+        # 同名合并卡里还没补线路的来源（drpy / Python / 红果）：详情或起播时
+        # 由 app._expand_deferred 补进 lines，线路名带「源名称：线路名」。
+        "deferred": [dict(d) for d in (t.deferred or []) if isinstance(d, dict)],
         "primary_ext": "mp4" if ".mp4" in first_url.lower() else "m3u8",
     }
 

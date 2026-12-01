@@ -822,12 +822,31 @@ def _prewarm_search(request: Request, briefs: list[dict],
 
 
 async def _online_brief(request: Request, brief: dict | None) -> dict | None:
-    """在线源条目补播放地址（红果 / drpy JS 源）。
+    """在线源条目补播放地址（红果 / drpy JS 源 / Python 源）。
 
     搜索结果与分类列表本身不带分集地址（要再查一次详情），所以在详情页、
     起播、分片这三条入口统一补一次；补完写回 store，后续请求直接命中。
+
+    同名合并卡还挂着别的来源（``deferred``），主来源补完后再顺带补它们，
+    换线菜单才会出现「源名称：线路名」。
     """
-    if not brief or brief.get("lines"):
+    if not brief:
+        return brief
+    try:
+        filled = await _fill_primary(request, brief)
+    except Exception as exc:  # noqa: BLE001 - 补失败保留原条目
+        runtime.log(f"online brief failed: {type(exc).__name__}")
+        filled = brief
+    try:
+        return await _expand_deferred(request, filled)
+    except Exception as exc:  # noqa: BLE001 - 合并线路补失败不影响主线路
+        runtime.log(f"deferred expand failed: {type(exc).__name__}")
+        return filled
+
+
+async def _fill_primary(request: Request, brief: dict) -> dict:
+    """只补卡片主来源自己的线路（drpy / Python / 红果 / CMS）。"""
+    if brief.get("lines"):
         return brief
     source = hongguo.find_source(str(brief.get("provider") or ""))
     if hongguo.enabled(source):
@@ -861,6 +880,112 @@ async def _online_brief(request: Request, brief: dict | None) -> dict | None:
     return updated or brief
 
 
+def _ep_dicts(lines) -> dict:
+    """Episode 对象 / dict 混排的线路表 → brief 契约里的纯 dict。"""
+    out: dict[str, list] = {}
+    for name, eps in (lines or {}).items():
+        rows = []
+        for ep in eps or []:
+            if isinstance(ep, dict):
+                rows.append(ep)
+                continue
+            rows.append({"title": str(getattr(ep, "title", "") or ""),
+                         "url": str(getattr(ep, "url", "") or ""),
+                         "direct": bool(getattr(ep, "direct", True)),
+                         "headers": dict(getattr(ep, "headers", None) or {})})
+        rows = [row for row in rows if row.get("url")]
+        if rows:
+            out[str(name)] = rows
+    return out
+
+
+async def _source_lines(request: Request, provider: str, vod_id: str) -> dict:
+    """按 provider 取一条在线条目的线路（纯 dict），失败返回空。"""
+    client = request.app.state.src
+    source = hongguo.find_source(provider)
+    if hongguo.enabled(source):
+        data = await hongguo.detail(client, source, vod_id)
+        if not isinstance(data, dict):
+            return {}
+        return _ep_dicts(hongguo.lines_of(source, data)[0])
+    source = pysrc.find_source(provider)
+    if pysrc.enabled(source):
+        data = await pysrc.detail(client, source, vod_id)
+        return _ep_dicts((data or {}).get("lines") or {})
+    source = drpy.find_source(provider)
+    if drpy.enabled(source):
+        data = await drpy.detail(client, source, vod_id)
+        return _ep_dicts((data or {}).get("lines") or {})
+    return await cms.fetch_lines(client, provider, vod_id)
+
+
+async def _expand_deferred(request: Request, brief: dict) -> dict:
+    """把同名合并卡里延期补线路的来源并进来（线路名带「源名称：」前缀）。
+
+    这些来源（drpy / Python 源 / 红果）的搜索列表只有详情页地址，搜索阶段
+    逐个回源会把延迟摊到每条结果上，所以推迟到详情/起播这一次。补到的线路
+    写回 store，之后再打开不会再回源。
+    """
+    pend = [d for d in (brief.get("deferred") or [])
+            if isinstance(d, dict) and str(d.get("provider") or "")]
+    if not pend:
+        return brief
+    # 无权/已停用的来源不必回源：补进来也会被 acl.filter_brief 裁掉。
+    pend = [d for d in pend if acl.provider_allowed(str(d.get("provider")))]
+    if not pend:
+        out = dict(brief)
+        out["deferred"] = []
+        return out
+
+    async def one(item: dict):
+        try:
+            got = await asyncio.wait_for(
+                _source_lines(request, str(item.get("provider")),
+                              str(item.get("vod_id") or "")), 8.0)
+        except Exception:  # noqa: BLE001 - 单个来源失败不影响其它
+            return item, {}
+        return item, got or {}
+
+    results = await asyncio.gather(*[one(item) for item in pend])
+    lines = dict(brief.get("lines") or {})
+    mapping = dict(brief.get("line_sources") or {})
+    added = 0
+    for item, got in results:
+        prefix = str(item.get("provider_name") or item.get("provider"))
+        for name, eps in (got or {}).items():
+            if not eps:
+                continue
+            key = f"{prefix}：{name}"
+            n = 2
+            while key in lines:
+                key = f"{prefix}：{name}·{n}"
+                n += 1
+            lines[key] = eps
+            mapping[key] = str(item.get("provider"))
+            added += 1
+    if not added:
+        # 一个都没补到（源站超时）：保留 deferred，下次打开详情再试。
+        return brief
+    out = dict(brief)
+    out["lines"] = lines
+    out["line_names"] = list(lines)
+    out["line_sources"] = mapping
+    out["episodes"] = max(len(eps) for eps in lines.values())
+    out["is_tv"] = bool(out.get("is_tv")) or out["episodes"] > 1
+    first = lines[out["line_names"][0]][0]
+    if not out.get("primary_ext") or out["line_names"][0] in (brief.get("line_names") or []):
+        out["primary_ext"] = ("mp4" if ".mp4" in str(first.get("url") or "").lower()
+                              else "m3u8")
+    out["deferred"] = []
+    try:
+        request.app.state.store.put_brief(out)
+    except Exception as exc:  # noqa: BLE001 - 写回失败不影响本次请求
+        runtime.log(f"deferred put_brief failed: {type(exc).__name__}")
+    runtime.log(f"deferred expand: {str(out.get('title'))[:24]} "
+                f"+{added} lines -> {out['line_names'][:4]}")
+    return out
+
+
 async def _drpy_play_url(request: Request, brief: dict, line: int,
                          index: int, url: str) -> str:
     """在线源的分集地址是「播放页」时，起播前换成真实 m3u8 / mp4。
@@ -875,7 +1000,12 @@ async def _drpy_play_url(request: Request, brief: dict, line: int,
         return text
     if _is_direct_media(text) or ".m3u8" in text.lower():
         return text
-    provider = str(brief.get("provider") or "")
+    names = brief.get("line_names") or []
+    name = names[line] if 0 <= line < len(names) else ""
+    # 同名合并卡的一条线路可能来自别的源（「源名称：线路名」），解析必须用
+    # 这条线路自己的 provider，否则会拿主来源的规则去解析别人的播放页。
+    provider = str((brief.get("line_sources") or {}).get(name)
+                   or brief.get("provider") or "")
     py_source = pysrc.find_source(provider)
     if pysrc.enabled(py_source):
         got = await pysrc.play(py_source, text)
@@ -893,8 +1023,6 @@ async def _drpy_play_url(request: Request, brief: dict, line: int,
         note = "drpy"
     if not got:
         return text
-    names = brief.get("line_names") or []
-    name = names[line] if 0 <= line < len(names) else ""
     eps = (brief.get("lines") or {}).get(name) or []
     if 0 <= index < len(eps) and isinstance(eps[index], dict):
         eps[index]["url"] = got

@@ -414,16 +414,22 @@ class HongguoIntegrationTest(unittest.TestCase):
             config.save(cfg)
             acl.invalidate()
 
-    def test_merge_keeps_pending_source_as_separate_card(self):
-        """红果卡没有播放地址，不能被同名 CMS 卡合并吃掉。"""
+    def test_merge_keeps_pending_source_inside_merged_card(self):
+        """红果卡没有播放地址，也不能被同名 CMS 卡「合并吃掉」。
+
+        早先是让它单独成卡，代价是用户开了跨源聚合仍看到多张同名卡；
+        现在挂进合并卡的 deferred，详情/起播时再补线路。
+        """
         ready = cms.OnlineTitle(
             provider="s_a", vod_id="1", title="同名剧",
             lines={"线路A": [cms.Episode("第1集", "http://a/1.m3u8")]})
         pending = cms.OnlineTitle(provider="hg_x", vod_id="2",
                                   title="同名剧", type_name="短剧")
         merged = cms.merge_titles([ready, pending])
-        self.assertEqual(len(merged), 2)
-        self.assertEqual({m.provider for m in merged}, {"s_a", "hg_x"})
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].provider, "s_a")
+        self.assertEqual([d["provider"] for d in merged[0].deferred], ["hg_x"])
+        self.assertEqual(merged[0].deferred[0]["vod_id"], "2")
 
     def test_app_treats_stream_url_as_direct_media(self):
         import app as appmod

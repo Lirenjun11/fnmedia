@@ -63,6 +63,11 @@ class OnlineTitle:
     # 缓存页会把 ``lines``（一页上万个分集地址）丢掉，只留这个集数，
     # 这样剧集卡片的 TV 标记/总集数不会因为裁剪而变成电影。
     ep_hint: int = 0
+    # 同名合并卡里「搜索结果不带分集」的其它来源（drpy / Python 源 / 红果）。
+    # 这些源要再查一次详情才有线路，搜索阶段硬查会把延迟摊到每个结果上；
+    # 折中做法是把它们挂在这张卡上，等点开详情/起播时再补线路。
+    # 元素：``{"provider": str, "vod_id": str, "provider_name": str}``。
+    deferred: list = field(default_factory=list)
 
     @property
     def online_id(self) -> str:
@@ -208,17 +213,16 @@ def _merge_bucket(bucket: list[OnlineTitle]) -> list[OnlineTitle]:
             first_by_provider[t.provider] = t
     if len(first_by_provider) <= 1:
         return bucket
-    # 有些源（自托管红果）搜索结果不带播放地址，要再查一次详情才有。
-    # 把它们并进合并卡会丢掉唯一那条「待补全」的线路，所以让它们各自成卡。
-    ready = [t for t in first_by_provider.values() if t.lines]
-    pending = [t for t in first_by_provider.values() if not t.lines]
-    if not ready:
-        return bucket
-    ordered = sorted(ready, key=lambda x: x.provider)
-    primary = ordered[0]
+    ordered = sorted(first_by_provider.values(), key=lambda x: x.provider)
+    # 搜索结果自带分集的源（CMS）直接并线；不带分集的源（drpy / Python /
+    # 红果）挂成 deferred，等详情页再补 —— 早先「有分集的才合并」会把
+    # 这些源整个踢出去各自成卡，用户开了跨源聚合仍看到一堆同名卡。
+    ready = [t for t in ordered if t.lines]
+    pending = [t for t in ordered if not t.lines]
+    primary = ready[0] if ready else pending[0]
     lines: dict[str, list] = {}
     line_sources: dict[str, str] = {}
-    for t in ordered:
+    for t in ready:
         prefix = str(t.provider_name or t.provider).strip()
         for name, eps in t.lines.items():
             key = name if t is primary else f"{prefix}：{name}"
@@ -228,8 +232,13 @@ def _merge_bucket(bucket: list[OnlineTitle]) -> list[OnlineTitle]:
                 n += 1
             lines[key] = eps
             line_sources[key] = t.provider
-    return ([replace(primary, lines=lines, line_sources=line_sources)]
-            + extra + pending)
+    deferred = [{"provider": t.provider, "vod_id": t.vod_id,
+                 "provider_name": str(t.provider_name or t.provider).strip()}
+                for t in ordered if t is not primary and not t.lines]
+    return ([replace(primary, lines=lines, line_sources=line_sources,
+                     deferred=deferred)]
+            + extra)
+
 
 
 def merge_titles(titles: list[OnlineTitle]) -> list[OnlineTitle]:
@@ -254,6 +263,45 @@ def merge_titles(titles: list[OnlineTitle]) -> list[OnlineTitle]:
     return out
 
 
+async def fetch_lines(client: httpx.AsyncClient, provider: str, vod_id: str,
+                      timeout: float = 8.0) -> dict[str, list[dict]]:
+    """按 provider + vod_id 回源取线路，返回 brief 里的纯 dict 结构。
+
+    同名合并卡的其它来源（drpy / Python / 红果）由各自适配层补线路，这里
+    只管苹果 CMS 接口的源；取不到返回空 dict，调用方按「该来源无贡献」处理。
+    """
+    pid = str(provider or "")
+    vid = str(vod_id or "")
+    if not pid or not vid:
+        return {}
+    source = next((s for s in config.enabled_sources()
+                   if str(s.get("id")) == pid), None)
+    if (not source or hongguo.enabled(source) or drpy.enabled(source)
+            or pysrc.enabled(source) or not source.get("api")):
+        return {}
+    try:
+        resp = await client.get(source["api"],
+                                params={"ac": "detail", "ids": vid},
+                                headers={"User-Agent": _UA}, timeout=timeout)
+        if resp.status_code != 200:
+            return {}
+        data = (_xml_to_json(resp.text) if "/at/xml" in source["api"].lower()
+                else resp.json())
+    except Exception:  # noqa: BLE001 - 回源失败当作没有线路
+        return {}
+    rows = data.get("list") if isinstance(data, dict) else None
+    for row in rows or []:
+        if str(row.get("vod_id") or "") != vid:
+            continue
+        title = map_vod(row, source)
+        if not title or not title.lines:
+            continue
+        return {name: [{"title": e.title, "url": e.url, "direct": e.direct,
+                        "headers": e.headers} for e in eps]
+                for name, eps in title.lines.items() if eps}
+    return {}
+
+
 async def ensure_lines(client: httpx.AsyncClient, store,
                        brief: dict | None, timeout: float = 8.0) -> dict | None:
     """CMS 源条目缺分集时，按 ``vod_id`` 回源取一次详情。
@@ -266,41 +314,20 @@ async def ensure_lines(client: httpx.AsyncClient, store,
         return None
     pid = str(brief.get("provider") or "")
     vod_id = str(brief.get("vod_id") or "")
-    if not pid or not vod_id:
+    lines = await fetch_lines(client, pid, vod_id, timeout=timeout)
+    if not lines:
         return None
-    source = next((s for s in config.enabled_sources()
-                   if str(s.get("id")) == pid), None)
-    if (not source or hongguo.enabled(source) or drpy.enabled(source)
-            or pysrc.enabled(source) or not source.get("api")):
-        return None
-    try:
-        resp = await client.get(source["api"],
-                                params={"ac": "detail", "ids": vod_id},
-                                headers={"User-Agent": _UA}, timeout=timeout)
-        if resp.status_code != 200:
-            return None
-        data = (_xml_to_json(resp.text) if "/at/xml" in source["api"].lower()
-                else resp.json())
-        rows = data.get("list") if isinstance(data, dict) else None
-        for row in rows or []:
-            if str(row.get("vod_id") or "") != vod_id:
-                continue
-            title = map_vod(row, source)
-            if not title or not title.lines:
-                continue
-            from fake import brief_of
-            fresh = brief_of(title, str(brief.get("guid") or ""))
-            updated = dict(brief)
-            for key in ("lines", "line_names", "line_sources", "episodes",
-                        "primary_ext", "title", "poster", "overview",
-                        "actor", "director", "remarks", "type_name"):
-                if fresh.get(key):
-                    updated[key] = fresh[key]
-            store.put_brief(updated)
-            return updated
-    except Exception:  # noqa: BLE001 - 回源失败就保留原条目
-        return None
-    return None
+    updated = dict(brief)
+    updated["lines"] = lines
+    updated["line_names"] = list(lines)
+    updated["line_sources"] = {name: pid for name in lines}
+    updated["episodes"] = max(len(eps) for eps in lines.values())
+    updated["primary_ext"] = ("mp4" if ".mp4" in
+                              str(lines[updated["line_names"][0]][0].get("url", "")).lower()
+                              else "m3u8")
+    store.put_brief(updated)
+    return updated
+
 
 
 async def search_source(client: httpx.AsyncClient, source: dict,
