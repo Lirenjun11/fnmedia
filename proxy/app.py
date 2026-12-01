@@ -1112,6 +1112,24 @@ def _play_start(request: Request) -> int:
     return 0
 
 
+def _resume_start(guid: str, brief: dict, index: int) -> int:
+    """本机播放记录里的续播点（秒）。
+
+    详情页起播时客户端只从 ``play/info`` 的 ``watched_ts`` 拿到进度，
+    ``play/play`` 里**不带** ``startTimestamp``（只有「继续观看」入口会把
+    进度回传），所以详情页那条链路必须由服务端补起点，否则同一条目从
+    继续观看进去能接着播、从详情页进去却是从头播。
+
+    剧集只认「最后观看的那一集」：其它集返回 0，避免选集时串进度。
+    """
+    try:
+        if brief.get("is_tv"):
+            return playstate.episode_ts(guid, fake.episode_guid(guid, index))
+        return playstate.ts_for(guid)
+    except Exception:  # noqa: BLE001 - 读进度失败绝不能拖垮起播
+        return 0
+
+
 @app.post("/v/api/v1/play/info")
 async def play_info_route(request: Request):
     body = await _body(request)
@@ -1360,15 +1378,7 @@ async def media_range_route(file_hash: str, request: Request):
             if not start:
                 # 1.13 续播不回传起点（Play-Link 是 App 内部 UUID），从播放
                 # 记录取：服务端把清单裁到断点，不依赖客户端注入/seek。
-                # 剧集只认“最后观看的那一集”，避免用别集进度错位裁剪。
-                try:
-                    if brief.get("is_tv"):
-                        start = playstate.episode_ts(
-                            guid, fake.episode_guid(guid, index))
-                    else:
-                        start = playstate.ts_for(guid)
-                except Exception:
-                    start = 0
+                start = _resume_start(guid, brief, index)
             if 5 <= start <= 43200:
                 # 超过片长 95% 视为“已看完重看”，从头播。
                 meta = hls.get_playlist_meta((guid, line, index)) or {}
@@ -1452,6 +1462,11 @@ async def play_play(request: Request):
                           or body.get("start_ts") or 0))
     except (TypeError, ValueError):
         start = 0
+    if not (5 <= start <= 43200):
+        # 「详情页 → 播放」这条链路客户端不带 startTimestamp（进度只在
+        # play/info 的 watched_ts 里给过一次），只有「继续观看」入口才回传。
+        # 不在这里补，就会出现「继续观看能接着播、详情页进去从头播」。
+        start = _resume_start(guid, brief, index)
     if 5 <= start <= 43200:
         # 超过片长 95% 的起点视为“已看完重看”，从头开始，避免一进去就结束。
         meta = hls.get_playlist_meta((guid, line, index)) or {}

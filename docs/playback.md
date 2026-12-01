@@ -10,6 +10,7 @@
 
 - 拦截 `PUT/DELETE /v/api/v1/item/favorite`、`POST/DELETE /v/api/v1/item/watched`、`POST/DELETE /v/api/v1/favorite/list`、`POST /v/api/v1/play/record`、`GET /v/api/v1/play/list`、`POST /v/api/v1/play/info`，并在详情与搜索卡片回填 `is_favorite / is_watched / watched_ts / ts / duration`。
 - 续播：官方 Web/App 拿 `play/info` 响应里的 **`item.watched_ts`**（秒）作为起播位置，外层 `ts` 不会被读，因此两处同步回填；`play/play` 请求里的 `startTimestamp` 会带进播放地址，HLS 点播清单再注入 `#EXT-X-START`，让不自行 seek 的原生播放器也能接着播。起播点超过片长 95% 视为“已看完重看”，从头开始。
+  - **详情页入口与继续观看入口的差别**：客户端只在「继续观看」里把进度回传成 `startTimestamp`，从详情页点播放时什么都不带。因此 `play/play` 在 `startTimestamp` 缺失/无效时会用 `app._resume_start()` 从本机播放记录补起点（剧集只认最后观看的那一集，其它集返回 0），否则会出现「继续观看能接着播、详情页进去从头播」。
 - `watched_ts` 只表示播放进度（秒）；“标记已看的时间”放在 `watched_at`，不能混用——客户端会把 unix 时间戳当成播放位置跳到片尾。
 - 剧集进度按“最后观看的那一集”记录：换集时不会用旧集位置取 max，选集列表只给该集回填进度条；`play/info` 传剧 guid 时会解析到最后观看的那一集。
 - 收藏、已看、收藏夹、首页「继续观看」均可用；看完 95% 自动移出继续观看并标记已看。

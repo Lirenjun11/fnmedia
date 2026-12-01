@@ -195,6 +195,41 @@ class PlayStateTest(unittest.TestCase):
                 "media_guid": mg, "startTimestamp": 90}).json()["data"]
             self.assertIn("start=90", data["play_link"])
 
+    def test_detail_page_play_resumes_without_start_timestamp(self):
+        """详情页起播不带 startTimestamp，服务端必须按播放记录补起点。
+
+        客户端只在「继续观看」入口把进度回传（startTimestamp），从详情页
+        点播放时什么都不带。只认前者就会出现「继续观看能接着播、从详情页
+        进去从头播」。剧集还要只认最后观看的那一集，别串集。
+        """
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([make_tv()])[0]
+            tv = brief["guid"]
+            eg1 = fake.episode_guid(tv, 0)
+            eg2 = fake.episode_guid(tv, 1)
+            client.post("/v/api/v1/play/record", json={
+                "guid": tv, "item_guid": eg2,
+                "media_guid": fake.ep_media_guid(eg2),
+                "ts": 150, "duration": 600})
+
+            same = client.post("/v/api/v1/play/play", json={
+                "media_guid": fake.ep_media_guid(eg2)}).json()["data"]
+            self.assertIn("start=150", same["play_link"])
+
+            other = client.post("/v/api/v1/play/play", json={
+                "media_guid": fake.ep_media_guid(eg1)}).json()["data"]
+            self.assertNotIn("start=", other["play_link"])
+
+    def test_movie_play_resumes_without_start_timestamp(self):
+        with TestClient(appmod.app) as client:
+            guid, mg = self.open_item(client)
+            client.post("/v/api/v1/play/record", json={
+                "item_guid": guid, "ts": 90, "duration": 600})
+            data = client.post("/v/api/v1/play/play", json={
+                "media_guid": mg}).json()["data"]
+            self.assertIn("start=90", data["play_link"])
+
     def test_finished_item_leaves_history(self):
         with TestClient(appmod.app) as client:
             guid, _ = self.open_item(client)
