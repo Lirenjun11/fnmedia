@@ -32,6 +32,7 @@ import hongguo
 import playcache
 import playstate
 import playstate_api
+import pysrc
 import runtime
 import skipmarks
 import tmdb
@@ -837,6 +838,15 @@ async def _online_brief(request: Request, brief: dict | None) -> dict | None:
             runtime.log(f"hongguo ensure error: {type(exc).__name__}")
             return brief
         return updated or brief
+    source = pysrc.find_source(str(brief.get("provider") or ""))
+    if pysrc.enabled(source):
+        try:
+            updated = await pysrc.ensure_lines(
+                request.app.state.src, request.app.state.store, brief)
+        except Exception as exc:  # noqa: BLE001 - 补失败保留原条目
+            runtime.log(f"pysrc ensure error: {type(exc).__name__}")
+            return brief
+        return updated or brief
     source = drpy.find_source(str(brief.get("provider") or ""))
     if not drpy.enabled(source):
         # CMS 源（bd/bd12 等）：内存吃紧时线路会被卸掉，重启后也要能播。
@@ -853,26 +863,34 @@ async def _online_brief(request: Request, brief: dict | None) -> dict | None:
 
 async def _drpy_play_url(request: Request, brief: dict, line: int,
                          index: int, url: str) -> str:
-    """drpy 源的分集地址是「播放页」，起播前换成真实 m3u8 / mp4。
+    """在线源的分集地址是「播放页」时，起播前换成真实 m3u8 / mp4。
 
-    换到的直链写回 brief：后面的 preset / main / direct 三条链路与预热都直接
-    命中，不会为同一集重复解析。解析不出来就原样返回，让上层报错而不是
-    把一个 HTML 页面当清单去解析。
+    drpy 源走规则解析、Python 源走它自己的 ``playerContent``；换到的直链写回
+    brief：后面的 preset / main / direct 三条链路与预热都直接命中，不会为同一集
+    重复解析。解析不出来就原样返回，让上层报错而不是把一个 HTML 页面当清单
+    去解析。
     """
     text = str(url or "")
     if not text.startswith(("http://", "https://")):
         return text
     if _is_direct_media(text) or ".m3u8" in text.lower():
         return text
-    source = drpy.find_source(str(brief.get("provider") or ""))
-    if not drpy.enabled(source):
-        # CMS 采集站常把上游的播放页 HTML 直接塞进 vod_play_url（例如 bd
-        # 源给的是 dbku.tv/vodplay/*.html）。本条不是 drpy 源时，按域名
-        # 借同站的 drpy 规则解析，否则把 HTML 当清单抓只会超时 / 502。
-        source = drpy.find_source_for_url(text)
-        if not source:
-            return text
-    got = await drpy.resolve(request.app.state.src, source, text)
+    provider = str(brief.get("provider") or "")
+    py_source = pysrc.find_source(provider)
+    if pysrc.enabled(py_source):
+        got = await pysrc.play(py_source, text)
+        note = "pysrc"
+    else:
+        source = drpy.find_source(provider)
+        if not drpy.enabled(source):
+            # CMS 采集站常把上游的播放页 HTML 直接塞进 vod_play_url（例如 bd
+            # 源给的是 dbku.tv/vodplay/*.html）。本条不是 drpy 源时，按域名
+            # 借同站的 drpy 规则解析，否则把 HTML 当清单抓只会超时 / 502。
+            source = drpy.find_source_for_url(text)
+            if not source:
+                return text
+        got = await drpy.resolve(request.app.state.src, source, text)
+        note = "drpy"
     if not got:
         return text
     names = brief.get("line_names") or []
@@ -884,8 +902,8 @@ async def _drpy_play_url(request: Request, brief: dict, line: int,
         try:
             request.app.state.store.put_brief(brief)
         except Exception as exc:  # noqa: BLE001 - 写回失败不影响本次播放
-            runtime.log(f"drpy put_brief failed: {type(exc).__name__}")
-    runtime.log(f"drpy play: ep{index + 1} -> {got[:70]}")
+            runtime.log(f"{note} put_brief failed: {type(exc).__name__}")
+    runtime.log(f"{note} play: ep{index + 1} -> {got[:70]}")
     return got
 
 

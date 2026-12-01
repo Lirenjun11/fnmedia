@@ -331,6 +331,11 @@ export const api = {
       source: Source;
       probe: { ok: boolean; title: string; classes: number; message: string };
     }>('/v/api/ext/sources/drpy', json('POST', value)),
+  addPySource: (value: { name?: string; code: string }) =>
+    request<{
+      source: Source;
+      probe: { ok: boolean; title: string; classes: number; message: string };
+    }>('/v/api/ext/sources/py', json('POST', value)),
   batchSources: (ids: string[], action: 'enable' | 'disable' | 'delete') =>
     request<{ changed: number; action: string; total: number }>(
       '/v/api/ext/sources/batch', json('POST', { ids, action })),

@@ -17,6 +17,7 @@ import httpx
 import config
 import drpy
 import hongguo
+import pysrc
 
 _MEDIA = re.compile(r"\.(m3u8|mp4|flv|mkv|ts)(\?|$)", re.I)
 _UA = "Mozilla/5.0 (compatible; fnmedia-ext/0.1)"
@@ -270,7 +271,7 @@ async def ensure_lines(client: httpx.AsyncClient, store,
     source = next((s for s in config.enabled_sources()
                    if str(s.get("id")) == pid), None)
     if (not source or hongguo.enabled(source) or drpy.enabled(source)
-            or not source.get("api")):
+            or pysrc.enabled(source) or not source.get("api")):
         return None
     try:
         resp = await client.get(source["api"],
@@ -314,6 +315,12 @@ async def search_source(client: httpx.AsyncClient, source: dict,
     if drpy.enabled(source):
         try:
             return await drpy.search_titles(client, source, keyword)
+        except Exception:  # noqa: BLE001 - 单源失败不影响其它源
+            return []
+    # Python 源（TVBox class Spider）：调它自己的 searchContent。
+    if pysrc.enabled(source):
+        try:
+            return await pysrc.search_titles(client, source, keyword)
         except Exception:  # noqa: BLE001 - 单源失败不影响其它源
             return []
     try:

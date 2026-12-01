@@ -21,6 +21,7 @@ import drpy
 import hls
 import hongguo
 import playcache
+import pysrc
 import runtime
 import subscription
 import tmdb
@@ -58,9 +59,9 @@ async def body_json(request: Request) -> dict:
 def _version() -> str:
     try:
         version_file = Path(__file__).resolve().parent.parent / "VERSION"
-        return version_file.read_text(encoding="utf-8").strip() or "0.0.2.20"
+        return version_file.read_text(encoding="utf-8").strip() or "0.0.2.21"
     except OSError:
-        return "0.0.2.20"
+        return "0.0.2.21"
 
 
 def _public_config() -> dict:
@@ -243,6 +244,50 @@ async def add_drpy_source(request: Request):
     runtime.log(f"drpy source added: {candidate['name']} "
                 f"host={host} classes={probe.get('classes')}")
     return ok({"source": {k: v for k, v in candidate.items() if k != "rule"},
+               "probe": probe})
+
+
+@router.post("/sources/py")
+async def add_py_source(request: Request):
+    """录入一个 TVBox Python 源（``class Spider`` 的 ``.py`` 单文件）。
+
+    源码整段存进配置，调用时起一次性子进程执行（超时直接 kill），不把第三方
+    代码跑在服务进程里。方法返回值按 TVBox 约定解析成分类 / 列表 / 详情 /
+    播放地址，接入方式与 drpy 源一致。
+    """
+    guard(request)
+    body = await body_json(request)
+    code = str(body.get("code") or body.get("py") or "")
+    if not code.strip():
+        return fail("请粘贴 .py 源内容（class Spider）")
+    if len(code) > 400_000:
+        return fail("源文件过大（上限 400 KB）")
+    if "class Spider" not in code:
+        return fail("源码里没有 class Spider，不是 TVBox Python 源")
+    sid = pysrc.new_id(code)
+    host = pysrc.extract_host(code)
+    candidate = {
+        "id": sid,
+        "name": str(body.get("name") or "").strip()[:60]
+        or (f"Python 源（{urllib.parse.urlparse(host).netloc}）" if host
+            else "Python 源"),
+        "api": host or f"pysrc://{sid}",
+        "kind": pysrc.KIND,
+        "code": code,
+        "detail": host,
+        "from": "manual",
+        "enabled": bool(body.get("enabled", True)),
+    }
+    cfg = config.get()
+    if any(s.get("id") == sid for s in cfg["sources"]):
+        return fail("该 Python 源已录入")
+    probe = await pysrc.probe(request.app.state.src, candidate)
+    if not probe.get("ok"):
+        return fail(probe.get("message") or "源执行失败，拿不到分类或列表")
+    cfg["sources"].append(candidate)
+    config.save(cfg)
+    runtime.log(f"pysrc added: {candidate['name']} classes={probe.get('classes')}")
+    return ok({"source": {k: v for k, v in candidate.items() if k != "code"},
                "probe": probe})
 
 

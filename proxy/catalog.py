@@ -27,6 +27,7 @@ import cms
 import config
 import drpy
 import hongguo
+import pysrc
 import runtime
 
 STATE = config.STATE_DIR / "catalog.json"
@@ -454,7 +455,7 @@ class Catalog:
         order = sorted(
             self._routes.items(),
             key=lambda kv: 0 if str((kv[1] or {}).get("kind") or "") in
-            ("drpy", "hongguo") else 1)
+            ("drpy", "hongguo", "py") else 1)
         for cat, route in order:
             if warmed >= limit:
                 break
@@ -728,6 +729,14 @@ class Catalog:
             titles = await drpy.page_titles(client, source, type_id, 1)
             per_page = max(1, len(titles))
             total = len(titles) * 20
+        elif pysrc.enabled(source):
+            # Python 源（TVBox class Spider）自己会返回 pagecount/total，
+            # 有就用真的，没有按首屏条数估一个量级，翻到空页再收敛。
+            titles, pagecount, total = await pysrc.page(
+                client, source, type_id, 1)
+            per_page = max(1, len(titles))
+            total = total or (pagecount * per_page if pagecount
+                              else len(titles) * 20)
         else:
             payload = await _get_json(client, source["api"],
                                       {"ac": "detail", "t": type_id, "pg": 1},
@@ -834,6 +843,11 @@ class Catalog:
             source = drpy.find_source(str(source["id"])) or source
             titles = await drpy.page_titles(client, source,
                                             str(route["type_id"]), page)
+        elif pysrc.enabled(source):
+            # 源码同样只存在完整源配置里。
+            source = pysrc.find_source(str(source["id"])) or source
+            titles = await pysrc.page_titles(client, source,
+                                             str(route["type_id"]), page)
         else:
             payload = await _get_json(
                 client, route["api"],
@@ -870,7 +884,7 @@ class Catalog:
             # 老路由（per_page 落盘前建的）没有每页条数。drpy/红果的页长
             # 由源站决定（dbku 是 48），用首页实测一次并写回，避免 offset
             # 按 20 换算导致翻页重复/漏条。CMS 源仍按 PER_PAGE。
-            if str(route.get("kind") or "").lower() in ("drpy", "hongguo"):
+            if str(route.get("kind") or "").lower() in ("drpy", "hongguo", "py"):
                 first = await self._page(client, route, 1)
                 per_page = max(1, len(first)) if first else PER_PAGE
                 route["per_page"] = per_page
@@ -913,6 +927,12 @@ async def client_get_classes(client: httpx.AsyncClient, source: dict):
     # drpy 源按 class_parse 从首页导航抓分类。
     if drpy.enabled(source):
         rows = await drpy.classes(client, source)
+        return {"code": 1, "class": [{"type_id": r["id"], "type_name": r["name"]}
+                                     for r in rows]}
+    # Python 源（TVBox class Spider）走自己的 homeContent。
+    if pysrc.enabled(source):
+        source = pysrc.find_source(str(source.get("id") or "")) or source
+        rows = await pysrc.classes(source)
         return {"code": 1, "class": [{"type_id": r["id"], "type_name": r["name"]}
                                      for r in rows]}
     return await _get_json(client, source["api"], _params(source["api"]),

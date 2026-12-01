@@ -48,6 +48,8 @@
 | 手机 App 播放兜底 | 修复手机端「文件权限不足」403 | [docs/playback.md](docs/playback.md) |
 | 内网自建源 | 允许局域网 / 回环的订阅、海报与分片代理 | [docs/limitations.md](docs/limitations.md) |
 | 自托管红果服务 | 录入 hongguo-web 部署地址当片源用：搜索、详情、分集播放、账号授权与虚拟库按源建库 | 见「片源配置」页 |
+| Python 源 | 录入 TVBox `class Spider` 单文件 `.py`：子进程执行（超时终止），分类 / 搜索 / 详情 / 播放全链路可用 | [docs/py-source.md](docs/py-source.md) |
+| JS 源 | 录入 drpy2 单文件 `var rule = {...}`：只解析规则、不跑 Node | [docs/js-source.md](docs/js-source.md) |
 | 检查更新红点 | 手动 + 打开页面自动检查，只读不安装 | [docs/update-check.md](docs/update-check.md) |
 | 广告切片过滤 | 按清单文本特征跳过广告分片，默认关闭 | [docs/playback.md](docs/playback.md) |
 | 虚拟媒体库 | 媒体库首页注入榜单四库 + 海量分类四库，可开关；支持按片源映射（只显示指定源、按分类拆库）并按账号授权过滤 | [docs/virtual-library.md](docs/virtual-library.md) |
@@ -68,6 +70,8 @@ bash packaging/fpk/build.sh --fnpack .tools/fnpack   # 打包 FPK
 - [docs/playback.md](docs/playback.md) —— 播放链路、播放状态、手机 App 兜底
 - [docs/virtual-library.md](docs/virtual-library.md) —— 虚拟媒体库：榜单四库与海量分类四库
 - [docs/source-acl.md](docs/source-acl.md) —— 账号权限：身份识别、库/源授权、逃生方式
+- [docs/py-source.md](docs/py-source.md) —— Python 源：`class Spider` 录入、执行方式与边界
+- [docs/js-source.md](docs/js-source.md) —— JS 源（drpy2 单文件规则）
 - [docs/update-check.md](docs/update-check.md) —— 检查更新（只读）与红点提示
 - [docs/development.md](docs/development.md) —— 架构、构建、测试、发版
 - [docs/limitations.md](docs/limitations.md) —— 已知限制、免责声明、致谢

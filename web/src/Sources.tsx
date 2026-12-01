@@ -16,13 +16,16 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
   const [showAdd, setShowAdd] = useState(false);
   const [showHg, setShowHg] = useState(false);
   const [showJs, setShowJs] = useState(false);
+  const [showPy, setShowPy] = useState(false);
   const [showProbe, setShowProbe] = useState(false);
   const [keyword, setKeyword] = useState('');
   const [busy, setBusy] = useState('');
   const [form, setForm] = useState({ name: '', key: '', api: '', detail: '' });
   const [hgForm, setHgForm] = useState({ name: '', api: '', token: '' });
   const [jsForm, setJsForm] = useState({ name: '', rule: '' });
+  const [pyForm, setPyForm] = useState({ name: '', code: '' });
   const jsFileRef = useRef<HTMLInputElement | null>(null);
+  const pyFileRef = useRef<HTMLInputElement | null>(null);
   const [editing, setEditing] = useState<{
     id: string; name: string; key: string; api: string; detail: string;
   } | null>(null);
@@ -178,6 +181,44 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
     });
   }
 
+  async function loadPyFile(file: File) {
+    if (file.size > 400_000) {
+      notify(`源文件过大（${Math.ceil(file.size / 1024)} KB，上限 400 KB）`, 'err');
+      return;
+    }
+    let text = '';
+    try {
+      text = await file.text();
+    } catch {
+      notify(`读取 ${file.name} 失败`, 'err');
+      return;
+    }
+    if (!text.trim()) {
+      notify(`${file.name} 内容为空`, 'err');
+      return;
+    }
+    setPyForm((f) => ({
+      name: f.name.trim() ? f.name : file.name.replace(/\.(py|txt)$/i, ''),
+      code: text,
+    }));
+    notify(`已载入 ${file.name}（${Math.max(1, Math.round(text.length / 1024))} KB）`, 'ok');
+  }
+
+  async function doAddPy() {
+    await run('add-py', async () => {
+      const code = pyForm.code.trim();
+      if (!code) throw new Error('请粘贴或上传 .py 源内容');
+      const result = await api.addPySource({
+        name: pyForm.name.trim(), code,
+      });
+      setPyForm({ name: '', code: '' });
+      setShowPy(false);
+      notify(`Python 源已录入（${result.probe.title || result.source.name}，`
+        + `${result.probe.classes} 个分类），已启用`, 'ok');
+      await refresh();
+    });
+  }
+
   async function doSaveEdit() {
     if (!editing) return;
     await run('save-edit', async () => {
@@ -238,6 +279,9 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
           </button>
           <button className="btn sm info" onClick={() => setShowJs(!showJs)}>
             添加 JS 源
+          </button>
+          <button className="btn sm info" onClick={() => setShowPy(!showPy)}>
+            添加 Python 源
           </button>
           {selected.size === 0 && (
             <span className="small">勾选视频源后可进行批量操作</span>
@@ -392,6 +436,73 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
           </div>
         )}
 
+        {showPy && (
+          <div className="stack probe-box mt">
+            <p className="card-sub">
+              粘贴或上传 TVBox Python 源（<code>class Spider</code> 的 .py）全文，
+              方法返回 JSON 字符串即可。源码存进本机配置，调用时在独立子进程
+              里执行（超时直接终止），不会跑在服务进程内；分类 / 搜索 / 详情 /
+              播放与其它片源一致，也参与账号授权和虚拟库映射。
+            </p>
+            <div className="row">
+              <div className="grow">
+                <label className="field">名称（可选）</label>
+                <input type="text" value={pyForm.name} placeholder="例如：电影先生"
+                       onChange={(e) => setPyForm((f) => ({ ...f, name: e.target.value }))} />
+              </div>
+            </div>
+            <div>
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="field">源文件内容</label>
+                <div className="row" style={{ gap: 8 }}>
+                  <input
+                    ref={pyFileRef} type="file" style={{ display: 'none' }}
+                    accept=".py,.txt,text/x-python"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (file) void loadPyFile(file);
+                    }}
+                  />
+                  <button className="btn sm ghost" type="button"
+                          onClick={() => pyFileRef.current?.click()}>
+                    选择 .py 文件
+                  </button>
+                  {pyForm.code.trim() ? (
+                    <button className="btn sm ghost" type="button"
+                            onClick={() => setPyForm((f) => ({ ...f, code: '' }))}>
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              <textarea
+                rows={10} value={pyForm.code} spellCheck={false}
+                placeholder="class Spider(object): ...（也可以把 .py 文件直接拖进来）"
+                style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+                onChange={(e) => setPyForm((f) => ({ ...f, code: e.target.value }))}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) void loadPyFile(file);
+                }}
+              />
+              <p className="small">
+                {pyForm.code.trim()
+                  ? `已载入 ${pyForm.code.length.toLocaleString()} 字符，可直接录入`
+                  : '支持 .py / .txt，单文件上限 400 KB'}
+              </p>
+            </div>
+            <div className="row end">
+              <button className="btn primary sm" disabled={busy === 'add-py'}
+                      onClick={() => void doAddPy()}>
+                {busy === 'add-py' ? '校验中…' : '录入'}
+              </button>
+            </div>
+          </div>
+        )}
+
         {editing && (
           <div className="modal-overlay" onClick={() => setEditing(null)}>
             <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -481,6 +592,12 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                           <span className="badge" style={{ marginLeft: 6 }}
                                 title="drpy2 单文件 JS 源">
                             JS
+                          </span>
+                        )}
+                        {s.kind === 'py' && (
+                          <span className="badge" style={{ marginLeft: 6 }}
+                                title="TVBox Python 源（class Spider）">
+                            PY
                           </span>
                         )}
                       </td>
