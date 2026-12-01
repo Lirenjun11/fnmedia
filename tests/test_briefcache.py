@@ -1,5 +1,6 @@
 import _bootstrap
 import unittest
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -45,6 +46,22 @@ class BrowseCacheTest(unittest.TestCase):
                            "api": "https://a.invalid/api",
                            "enabled": enabled}]
         config.save(cfg)
+
+    def test_first_write_is_not_throttled_on_fresh_boot(self):
+        """刚开机的机器 monotonic 只有几秒，首次写入不能被节流吃掉。
+
+        节流哨兵以前写 0.0，判断 `now - 0.0 < TTL` 在开机头 20 秒内恒成立，
+        于是这段时间的浏览缓存一条都没落盘（升级/重启后卡片点不开）。
+        """
+        self._set_sources()
+        briefcache.reset()
+        with patch.object(briefcache.time, "monotonic", return_value=5.0):
+            briefcache.remember([{"guid": "a" * 32, "provider": "s_1",
+                                  "provider_name": "源一", "title": "刚开机",
+                                  "episodes": 1, "line_names": ["m3u8"],
+                                  "lines": {}}])
+        self.assertTrue(briefcache._FILE.exists())
+        self.assertIn("刚开机", briefcache._FILE.read_text(encoding="utf-8"))
 
     def test_browsed_brief_survives_restart(self):
         self._set_sources()

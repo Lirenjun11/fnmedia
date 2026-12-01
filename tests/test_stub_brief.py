@@ -142,6 +142,21 @@ class UnrichTest(_ConfigMixin, unittest.TestCase):
         self.assertIsNone(appmod._revive_ref(store, ["f" * 32]))
         appmod._REF_MISS.clear()
 
+    def test_revive_ref_works_right_after_boot(self):
+        """刚开机（monotonic 只有十几秒）时反查也要能用。
+
+        负结果缓存以前用 `float(_REF_MISS.get(v) or 0)` 和 300 秒比：
+        monotonic 是开机时长，刚开机 now 远小于 300 → 候选全被跳过 →
+        续播直接返回 None（CI 新 runner 上必现，本机 uptime 长才正常）。
+        """
+        store, guid = self._slim()
+        playstate.set_watched(guid, fake.episode_guid(guid, 0))
+        mg = fake.ep_media_guid(fake.episode_guid(guid, 0))
+        appmod._REF_MISS.clear()
+        with patch.object(appmod.time, "monotonic", return_value=12.0):
+            self.assertIsNotNone(appmod._revive_ref(store, [mg]))
+        appmod._REF_MISS.clear()
+
     def test_revive_ref_finds_newest_entry_among_many(self):
         """观看记录很多时也要按“最近看的”优先，不能随机切掉正在播的那条。
 

@@ -29,7 +29,7 @@ _WRITE_THROTTLE = 20.0
 _LOCK = threading.RLock()
 _items: dict[str, dict] = {}      # guid -> {"ts": float, "brief": dict}
 _loaded = False
-_last_write = 0.0
+_last_write = None
 
 
 def _load() -> None:
@@ -59,7 +59,9 @@ def _write(force: bool = False) -> None:
     global _last_write
     now = time.monotonic()
     with _LOCK:
-        if not force and now - _last_write < _WRITE_THROTTLE:
+        # None = 从没写过。monotonic 是开机时长，哨兵写 0.0 会让「刚开机的
+        # 头 20 秒」内所有写入都被当成节流命中而丢掉。
+        if not force and _last_write is not None and now - _last_write < _WRITE_THROTTLE:
             return
         _last_write = now
         payload = {"updated_at": int(time.time()), "items": _items}
@@ -79,7 +81,7 @@ def reset() -> None:
     with _LOCK:
         _items = {}
         _loaded = False
-        _last_write = 0.0
+        _last_write = None
 
 
 def remember(briefs: list[dict]) -> None:

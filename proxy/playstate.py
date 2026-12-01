@@ -25,7 +25,7 @@ _lock = threading.RLock()
 _users: dict[str, dict[str, dict]] = {}
 # 已从全局分区继承过旧记录的账号（持久化，避免重启后重复继承）
 _adopted: set[str] = set()
-_last_write = 0.0
+_last_write = None
 _loaded = False
 
 
@@ -182,7 +182,7 @@ def persist(force: bool = False) -> None:
     global _last_write
     now = time.monotonic()
     with _lock:
-        if not force and now - _last_write < _WRITE_THROTTLE:
+        if not force and _last_write is not None and now - _last_write < _WRITE_THROTTLE:
             return
         cfg = config.get()
         cfg["playstate"] = snapshot()

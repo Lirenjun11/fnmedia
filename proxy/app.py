@@ -1114,8 +1114,12 @@ def _revive_ref(store: cms.TitleStore, values: list[str]) -> dict | None:
     if not want:
         return None
     now = time.monotonic()
+    # 用 None 判断「还没记过失败」。以前写 `float(_REF_MISS.get(v) or 0)`
+    # 再和 300 比：monotonic 是开机时长，刚开机的机器 now 只有几十秒，
+    # now - 0 小于 300 → 候选全被跳过 → 反查直接返回 None，续播/继续观看
+    # 解析不出来（CI 新 runner 上必现，本机 uptime 长才看起来正常）。
     todo = [v for v in want
-            if now - float(_REF_MISS.get(v) or 0) > 300]
+            if _REF_MISS.get(v) is None or now - float(_REF_MISS[v]) > 300]
     if not todo:
         return None
     pool = set(todo)

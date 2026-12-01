@@ -25,7 +25,7 @@ _WRITE_THROTTLE = 30.0
 _LOCK = threading.RLock()
 _items: dict[str, dict] = {}      # guid -> {"ts": float, "brief": dict}
 _loaded = False
-_last_write = 0.0
+_last_write = None
 
 
 def _load() -> None:
@@ -51,7 +51,7 @@ def _write(force: bool = False) -> None:
     global _last_write
     now = time.monotonic()
     with _LOCK:
-        if not force and now - _last_write < _WRITE_THROTTLE:
+        if not force and _last_write is not None and now - _last_write < _WRITE_THROTTLE:
             return
         _last_write = now
         payload = {"updated_at": int(time.time()), "items": _items}
