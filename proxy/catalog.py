@@ -214,8 +214,10 @@ def _page_payload(key: tuple, ts: float,
         rec = {name: getattr(t, name, "") for name in _SLIM_FIELDS}
         rec["ep_hint"] = int(t.ep_hint or cms.episode_count(t))
         items.append(rec)
-    return json.dumps({"api": key[0], "type_id": key[1], "page": key[2],
-                       "ts": ts, "items": items},
+    # 键的第一位是 source_id：同一个部署地址可以拆出多个红果数据源
+    #（remote），它们 api 相同、tid 也可能撞名，键里不带源 id 会串页。
+    return json.dumps({"sid": key[0], "api": key[1], "type_id": key[2],
+                       "page": key[3], "ts": ts, "items": items},
                       ensure_ascii=False, separators=(",", ":"))
 
 
@@ -331,7 +333,9 @@ class Catalog:
                 except TypeError:
                     continue
             if restored:
-                key = (str(api), str(tid), int(page))
+                # 旧记录没有 sid 字段：恢复成空串即不与新键匹配（首览重抓，
+                # 一次性代价），避免同部署多红果源的旧缓存继续串页。
+                key = (str(rec.get("sid") or ""), str(api), str(tid), int(page))
                 self._pages[key] = (float(ts), restored)
                 self._page_json[key] = _page_payload(key, float(ts), restored)
 
@@ -388,7 +392,10 @@ class Catalog:
     async def load_classes(self, client, sources: list[dict],
                            force: bool = False) -> dict[str, list[dict]]:
         """按需拉取源站 ``ac=list`` 的全部分类并缓存，供管理页勾选。"""
-        targets = [s for s in sources[:8]
+        # 不能按数量截断：一个 hongguo-web 部署可以拆出多个数据源，加上
+        # CMS/py/drpy，勾进虚拟库的源很容易超过 8 个；被截掉的源连 force
+        # 重拉都轮不到，管理页永远看不到它的分类。
+        targets = [s for s in sources
                    if force or not self._classes.get(str(s.get("id") or ""))]
         if targets:
             async def fetch(source: dict):
@@ -461,7 +468,8 @@ class Catalog:
                 break
             if not isinstance(route, dict) or not route.get("api"):
                 continue
-            key = (route["api"], route.get("type_id"), 1)
+            key = (route.get("source_id") or "", route["api"],
+                   route.get("type_id"), 1)
             hit = self._pages.get(key)
             if hit and hit[1] and time.time() - hit[0] < PAGE_TTL:
                 continue
@@ -751,7 +759,7 @@ class Catalog:
         if not titles:
             return None
         # 探测页顺手入缓存，首次浏览第一页不必再打一次源站。
-        probe_key = (source["api"], type_id, 1)
+        probe_key = (source.get("id") or "", source["api"], type_id, 1)
         probe_slim = [_slim(t) for t in titles]
         probe_ts = time.time()
         self._pages[probe_key] = (probe_ts, probe_slim)
@@ -782,7 +790,8 @@ class Catalog:
         重抓，用户每进一次分类都要干等十几秒。这里改成 stale-while-revalidate：
         24 小时内的旧页立刻返回，刷新在后台做完写盘，下次进来就是新的。
         """
-        key = (route["api"], route["type_id"], page)
+        key = (route.get("source_id") or "", route["api"],
+               route["type_id"], page)
         hit = self._pages.get(key)
         if hit:
             age = time.time() - hit[0]
@@ -827,7 +836,8 @@ class Catalog:
 
     async def _fetch_page(self, client: httpx.AsyncClient, route: dict,
                           page: int, cache: bool = True) -> list[cms.OnlineTitle]:
-        key = (route["api"], route["type_id"], page)
+        key = (route.get("source_id") or "", route["api"],
+               route["type_id"], page)
         source = {"id": route.get("source_id") or "catalog",
                   "name": route.get("source_name") or "",
                   "api": route["api"],

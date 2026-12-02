@@ -378,7 +378,7 @@ class VlibTest(unittest.TestCase):
         with patch.object(catalog, "_get_json", fake_json), \
                 patch.object(catalog, "_page_rows", lambda payload, source: rows):
             got = asyncio.run(catalog.catalog._page(None, route, 1))
-        key = (route["api"], "11", 1)
+        key = ("s_1", route["api"], "11", 1)
         # 返回值必须是完整的：vlib 拿它写入 store，点开就能播。
         self.assertEqual(len(got[0].lines["m3u8"]), 3)
         cached = catalog.catalog._pages[key][1][0]
@@ -389,8 +389,8 @@ class VlibTest(unittest.TestCase):
     def test_catalog_page_serves_stale_then_refreshes(self):
         """过期页先返回旧数据，刷新在后台完成（不能同步干等源站）。"""
         catalog.catalog._pages.clear()
-        key = ("https://c.invalid/api", "9", 1)
-        route = {"api": key[0], "type_id": key[1], "source_id": "s_1"}
+        key = ("s_1", "https://c.invalid/api", "9", 1)
+        route = {"api": key[1], "type_id": key[2], "source_id": "s_1"}
         catalog.catalog._pages[key] = (
             time.time() - catalog.PAGE_TTL - 5,
             [make_title(vod_id="old", title="旧页")])
@@ -420,7 +420,7 @@ class VlibTest(unittest.TestCase):
         from pathlib import Path
 
         tmp = Path(tempfile.mkdtemp()) / "catalog_pages.json"
-        key = ("https://d.invalid", "3", 1)
+        key = ("", "https://d.invalid", "3", 1)
         catalog.catalog._pages = {key: (time.time(), [
             make_title(vod_id="kept", title="落盘页", episodes=2)])}
         catalog.catalog._page_json = {}
@@ -443,7 +443,7 @@ class VlibTest(unittest.TestCase):
         catalog.catalog._routes = {
             "a": {"api": "https://w.invalid", "type_id": "1"},
             "b": {"api": "https://w.invalid", "type_id": "2"}}
-        catalog.catalog._pages[("https://w.invalid", "1", 1)] = (
+        catalog.catalog._pages[("", "https://w.invalid", "1", 1)] = (
             time.time(), [make_title(vod_id="fresh")])
         calls = []
 

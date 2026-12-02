@@ -137,6 +137,53 @@ class HongguoAdapterTest(unittest.TestCase):
         self.assertTrue(eps[0].url.startswith("hgplay://"))
         self.assertFalse(eps[0].direct)
 
+    def test_lines_of_third_party_direct_url_episode(self):
+        """七猫/西饭等 JS 源的分集 id 就是源站 CDN 直链，直接当最终地址用。"""
+        detail = {"lines": [{"flag": "qimao", "name": "七猫短剧",
+                             "episodes": [
+                                 {"id": "https://cdn.invalid/x/1.m3u8",
+                                  "name": "第1集"},
+                                 {"id": "9002", "name": "第2集"}]}]}
+        lines, native = hongguo.lines_of(SOURCE, detail)
+        self.assertFalse(native)
+        eps = lines["七猫短剧"]
+        self.assertEqual(eps[0].url, "https://cdn.invalid/x/1.m3u8")
+        self.assertTrue(eps[0].direct)       # 直链不再解析
+        self.assertTrue(eps[1].url.startswith("hgplay://"))
+        self.assertFalse(eps[1].direct)      # 非 URL 形态仍走占位
+
+    def test_new_id_mixes_remote(self):
+        """同地址不同数据源必须得到不同 id，否则第二条录入被挡掉。"""
+        self.assertEqual(hongguo.new_id("http://a", ""),
+                         hongguo.new_id("http://a"))
+        self.assertNotEqual(hongguo.new_id("http://a"),
+                            hongguo.new_id("http://a", "qimao"))
+
+    def test_remote_param_added_to_content_requests(self):
+        """带 remote 的源条目所有内容请求都要带 source=。"""
+        client = FakeClient({"/api/search": SEARCH, "/api/detail": {}})
+        source = dict(SOURCE, remote="qimao")
+        asyncio.run(hongguo.search_titles(client, source, "x"))
+        asyncio.run(hongguo.detail(client, source, "100"))
+        self.assertEqual(client.calls[0]["params"].get("source"), "qimao")
+        self.assertEqual(client.calls[1]["params"].get("source"), "qimao")
+        # 不带 remote 的老条目行为不变
+        client2 = FakeClient({"/api/search": SEARCH})
+        asyncio.run(hongguo.search_titles(client2, SOURCE, "x"))
+        self.assertNotIn("source", client2.calls[0]["params"])
+
+    def test_remote_sources_reads_source_list(self):
+        client = FakeClient({"/api/sources": {"active": "hongguo", "sources": [
+            {"id": "hongguo", "name": "红果短剧（内置）", "active": True,
+             "lastError": ""},
+            {"id": "qimao", "name": "七猫短剧", "active": False,
+             "lastError": ""},
+        ]}})
+        rows = asyncio.run(hongguo.remote_sources(client, SOURCE))
+        self.assertEqual([r["id"] for r in rows], ["hongguo", "qimao"])
+        self.assertEqual(rows[0]["name"], "红果短剧（内置）")
+        self.assertTrue(rows[0]["active"])
+
     def test_probe_rejects_non_hongguo_service(self):
         client = FakeClient({"/health": {"service": "something-else"}})
         result = asyncio.run(hongguo.probe(client, SOURCE))
