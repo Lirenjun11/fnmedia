@@ -614,6 +614,18 @@ class VlibSourceMappingTest(unittest.TestCase):
         self.assertIn("src:s_1:1", keys)
         self.assertIn("src:s_1:2", keys)
 
+    def test_stale_route_ids_do_not_resurrect_after_refresh(self):
+        """缓存有效时，重新拉取分类后旧分类不能借路由回流到授权页。"""
+        catalog.catalog._classes = {"s_1": [{"id": "9", "name": "新分类",
+                                             "junk": False, "mdb": "Movie"}]}
+        # _routes 里仍留着旧分类 1/2 的持久化路由
+        rows = vlib.selected_classes("s_1")
+        self.assertEqual([r["id"] for r in rows], ["9"])
+        keys = [r["key"] for r in vlib.library_keys()]
+        self.assertIn("src:s_1:9", keys)
+        self.assertNotIn("src:s_1:1", keys)
+        self.assertNotIn("src:s_1:2", keys)
+
     def test_account_source_grant_filters_libraries(self):
         cfg = config.get()
         cfg.update({"acl_enabled": True,

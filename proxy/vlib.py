@@ -79,11 +79,13 @@ def selected_classes(sid: str) -> list[dict]:
     时这一组根本不在列表里，保存后自然显示成没勾上。
     """
     rows = list(catalog.catalog.classes(sid))
-    have = {str(r.get("id")) for r in rows}
-    for cid in catalog.catalog.route_ids(sid):
-        if cid and cid not in have:
-            have.add(cid)
-            rows.append({"id": cid, "name": cid, "junk": False})
+    if not rows:
+        # 缓存丢失时才用已建路由兜底。缓存有效时不能并入：源站分类改版、
+        # 重新拉取分类后，旧 type_id 的路由还持久化着，会借这条回流到
+        # 授权页，表现为「重新获取分类并保存后，旧分类还在，清缓存才消失」。
+        for cid in catalog.catalog.route_ids(sid):
+            if cid:
+                rows.append({"id": cid, "name": cid, "junk": False})
     picked = (config.get().get("vlib_class_ids") or {}).get(sid)
     if isinstance(picked, list) and picked:
         wanted = {str(x) for x in picked}
