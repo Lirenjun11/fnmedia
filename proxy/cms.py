@@ -99,7 +99,8 @@ def episode_count(t: OnlineTitle) -> int:
                int(t.ep_hint or 0))
 
 
-def parse_play(play_from: str, play_url: str, api: str) -> dict:
+def parse_play(play_from: str, play_url: str, api: str,
+               keep_internal: bool = False) -> dict:
     parts = (play_url or "").split("$$$")
     froms = (play_from or "").split("$$$")
     parsed = urllib.parse.urlparse(api)
@@ -114,6 +115,14 @@ def parse_play(play_from: str, play_url: str, api: str) -> dict:
             ep_name, url = raw.split("$", 1)
             url = url.strip()
             if not url.startswith(("http://", "https://")):
+                # TVBox py 源的分集常常是内部 ID（如 ``152491|jsm3u8|1``），
+                # 播放时由源自己的 playerContent 换真实地址。默认仍然丢弃
+                # （CMS 采集站的脏数据），py 源传 keep_internal 才保留——
+                # 否则整条线路被丢成 lines=0，播放环节直接 404。
+                if not (keep_internal and url and not url.startswith("hgplay://")):
+                    continue
+                eps.append(Episode(title=ep_name.strip() or f"第{len(eps) + 1}集",
+                                   url=url, direct=False, headers={}))
                 continue
             eps.append(Episode(title=ep_name.strip() or f"第{len(eps) + 1}集",
                                url=url, direct=bool(_MEDIA.search(url)),

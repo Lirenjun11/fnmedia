@@ -987,17 +987,17 @@ async def _expand_deferred(request: Request, brief: dict) -> dict:
 
 async def _drpy_play_url(request: Request, brief: dict, line: int,
                          index: int, url: str) -> str:
-    """在线源的分集地址是「播放页」时，起播前换成真实 m3u8 / mp4。
+    """在线源的分集地址换成真实 m3u8 / mp4 直链。
 
-    drpy 源走规则解析、Python 源走它自己的 ``playerContent``；换到的直链写回
-    brief：后面的 preset / main / direct 三条链路与预热都直接命中，不会为同一集
-    重复解析。解析不出来就原样返回，让上层报错而不是把一个 HTML 页面当清单
-    去解析。
+    drpy 源走规则解析播放页；Python 源的分集还可能是 TVBox 内部 ID
+    （``152491|jsm3u8|1``，非 http），由它自己的 ``playerContent`` 按线路
+    flag 换址。换到的直链写回 brief：后面的 preset / main / direct 三条链路
+    与预热都直接命中，不会为同一集重复解析。解析不出来就原样返回，让上层
+    报错而不是把一个 HTML 页面当清单去解析。
     """
     text = str(url or "")
-    if not text.startswith(("http://", "https://")):
-        return text
-    if _is_direct_media(text) or ".m3u8" in text.lower():
+    if text.startswith(("http://", "https://")) and (
+            _is_direct_media(text) or ".m3u8" in text.lower()):
         return text
     names = brief.get("line_names") or []
     name = names[line] if 0 <= line < len(names) else ""
@@ -1007,9 +1007,12 @@ async def _drpy_play_url(request: Request, brief: dict, line: int,
                    or brief.get("provider") or "")
     py_source = pysrc.find_source(provider)
     if pysrc.enabled(py_source):
-        got = await pysrc.play(py_source, text)
+        # 内部 ID / 播放页都递给 playerContent；线路名就是 TVBox 的 play from。
+        got = await pysrc.play(py_source, text, flag=name)
         note = "pysrc"
     else:
+        if not text.startswith(("http://", "https://")):
+            return text
         source = drpy.find_source(provider)
         if not drpy.enabled(source):
             # CMS 采集站常把上游的播放页 HTML 直接塞进 vod_play_url（例如 bd
@@ -1554,10 +1557,13 @@ async def media_range_route(file_hash: str, request: Request):
     if not picked:
         return Response(status_code=404)
     url = picked[0]
-    if not str(url).startswith(("http://", "https://")):
+    if str(url).startswith("hgplay://"):
         # 红果 JS 源占位地址：明确失败，不要当 HLS 去解析。
         return Response(status_code=404)
+    # py 源的 TVBox 内部 ID 在这里换成真实地址；换不到再 404。
     url = await _drpy_play_url(request, brief, line, index, url)
+    if not str(url).startswith(("http://", "https://")):
+        return Response(status_code=404)
     is_hls = not _is_direct_media(url)
     runtime.log(f"media/range takeover: {brief.get('title', '')[:30]} "
                 f"ep{index + 1} line{line} -> {'hls' if is_hls else 'direct'}")
@@ -1634,11 +1640,14 @@ async def play_play(request: Request):
     if not picked:
         return _err("该片暂无可用播放线路", 404)
     url, _ = picked
-    if not str(url).startswith(("http://", "https://")):
+    if str(url).startswith("hgplay://"):
         # 红果 JS 源的占位地址（hgplay://）：本扩展只接管内置源，
         # 直接给明确提示，别让客户端拿到一个必然失败的地址。
         return _err("该线路暂不支持，请在红果服务里切换内置源", 404)
+    # py 源的 TVBox 内部 ID 在这里换成真实地址；换不到再报错。
     url = await _drpy_play_url(request, brief, line, index, url)
+    if not str(url).startswith(("http://", "https://")):
+        return _err("该线路暂时无法获取播放地址", 404)
     is_hls = not _is_direct_media(url)
     suffix = "preset.m3u8" if is_hls else "direct"
     if not is_hls:

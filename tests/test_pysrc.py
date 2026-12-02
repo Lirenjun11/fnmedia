@@ -101,6 +101,30 @@ class Spider(object):
                            "url": "https://vip.example.com/share/abc.html"})
 '''
 
+ID_CODE = r'''
+import json
+
+class Spider(object):
+    """分集地址是 TVBox 内部 ID 的源（旧版插件形态）。"""
+
+    def homeContent(self, filter):
+        return json.dumps({"class": [{"type_id": "1", "type_name": "剧"}]})
+
+    def detailContent(self, ids):
+        return json.dumps({"list": [{
+            "vod_id": str(ids[0]),
+            "vod_name": "内部ID剧",
+            "vod_play_from": "jsm3u8",
+            "vod_play_url": "第1集$152491|jsm3u8|1#第2集$152491|jsm3u8|2",
+        }]})
+
+    def playerContent(self, flag, id, vipFlags=None):
+        return json.dumps({
+            "parse": 0,
+            "url": "https://cdn.example.com/%s-%s.m3u8" % (
+                flag, str(id).split("|")[0])})
+'''
+
 
 def _source(code, sid="py_test", name="测试 Py 源"):
     return {"id": sid, "name": name, "kind": pysrc.KIND, "code": code,
@@ -181,6 +205,42 @@ class PySrcTest(unittest.TestCase):
         got = asyncio.run(pysrc.play(
             _source(code), "https://silidm.example.com/play/1-1-1.html"))
         self.assertEqual(got, "https://cdn.example.com/x.m3u8")
+
+    def test_parse_play_keeps_internal_ids_only_when_asked(self):
+        """CMS 采集站默认丢非 http 分集；py 源传 keep_internal 才保留。"""
+        froms, urls = "jsm3u8", "第1集$152491|jsm3u8|1#第2集$152491|jsm3u8|2"
+        self.assertEqual(cms.parse_play(froms, urls, "https://a.invalid"), {})
+        lines = cms.parse_play(froms, urls, "https://a.invalid",
+                               keep_internal=True)
+        eps = lines["jsm3u8"]
+        self.assertEqual([e.url for e in eps],
+                         ["152491|jsm3u8|1", "152491|jsm3u8|2"])
+        self.assertFalse(eps[0].direct)
+        self.assertEqual(eps[0].title, "第1集")
+
+    def test_detail_keeps_internal_id_lines(self):
+        """旧版插件的内部 ID 分集必须成线，不能再丢成 lines=0。"""
+        data = asyncio.run(pysrc.detail(None, _source(ID_CODE), "152491"))
+        self.assertIsNotNone(data)
+        eps = data["lines"]["jsm3u8"]
+        self.assertEqual(len(eps), 2)
+        self.assertEqual(eps[0].url, "152491|jsm3u8|1")
+        self.assertFalse(eps[0].direct)
+
+    def test_play_resolves_internal_id_with_flag(self):
+        """内部 ID 原样递给 playerContent，线路名作为 flag 一起传。"""
+        got = asyncio.run(pysrc.play(
+            _source(ID_CODE), "152491|jsm3u8|1", flag="jsm3u8"))
+        self.assertEqual(got, "https://cdn.example.com/jsm3u8-152491.m3u8")
+
+    def test_play_resolves_protocol_relative_url(self):
+        """playerContent 回 ``//host/x.m3u8`` 时按源站根地址补协议。"""
+        code = ID_CODE.replace(
+            '"url": "https://cdn.example.com/%s-%s.m3u8" % (',
+            '"url": "//cdn.example.com/%s-%s.m3u8" % (')
+        got = asyncio.run(pysrc.play(
+            _source(code), "152491|jsm3u8|1", flag="jsm3u8"))
+        self.assertEqual(got, "https://cdn.example.com/jsm3u8-152491.m3u8")
 
     def test_stdout_noise_does_not_break_result(self):
         rows = asyncio.run(pysrc.classes(_source(NOISY_CODE)))

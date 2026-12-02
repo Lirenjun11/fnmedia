@@ -275,7 +275,9 @@ def _lines_of(source: dict, row: dict) -> dict:
     if not froms or not urls:
         return {}
     api = base_url(source) or str(source.get("api") or "")
-    return cms.parse_play(froms, urls, api)
+    # TVBox py 源的分集常是内部 ID（``第01集$152491|jsm3u8|1``），保留下来，
+    # 播放前由 playerContent 换真实地址（app._drpy_play_url → pysrc.play）。
+    return cms.parse_play(froms, urls, api, keep_internal=True)
 
 
 async def detail(client, source: dict, vod_id: str) -> dict | None:
@@ -368,6 +370,11 @@ async def play(source: dict, url: str, flag: str = "") -> str:
     if not isinstance(data, dict):
         return ""
     out = str(data.get("url") or data.get("playUrl") or "").strip()
+    if out.startswith("//"):
+        # 协议相对地址（部分源这么回）：用源站根地址补全协议。
+        base = base_url(source)
+        if base:
+            out = urllib.parse.urlsplit(base).scheme + ":" + out
     if not out.startswith(("http://", "https://")):
         return ""
     if str(data.get("parse") or "0") in ("1", "true") and not _DIRECT_RE.search(out):

@@ -85,6 +85,9 @@ class SourceLiveTest(unittest.TestCase):
             "source_id": "s_old", "source_name": "旧源", "type_id": 1,
             "type_name": "电影", "total": 500, "pages": 10}}
         catalog.catalog._updated_at = time.time()
+        # 前面的用例可能刚触发过路由重建（_last_attempt 在 30 秒窗口内），
+        # 不清掉的话本用例的 needs_rebuild 断言就看时序碰运气。
+        catalog.catalog._last_attempt = 0.0
         self.assertIsNotNone(catalog.catalog.route("movie"))
         publish([src("s_old", False), src("s_new", True)])
         self.assertIsNone(catalog.catalog.route("movie"))
