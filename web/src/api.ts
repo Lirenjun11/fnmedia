@@ -321,11 +321,16 @@ export const api = {
     request<{ theme: string }>('/v/api/ext/ui/theme', json('PATCH', { theme })),
   addSource: (value: { name: string; api: string; key?: string; detail?: string }) =>
     request<{ source: Source }>('/v/api/ext/sources', json('POST', value)),
-  addHongguoSource: (value: { name?: string; api: string; token?: string }) =>
+  addHongguoSource: (value: { name?: string; api: string; token?: string; remote?: string }) =>
     request<{
       source: Source;
       probe: { ok: boolean; version: string; active: string; message: string };
     }>('/v/api/ext/sources/hongguo', json('POST', value)),
+  hongguoRemoteSources: (url: string, token: string) =>
+    request<{
+      health: { ok: boolean; version: string; active: string; message: string };
+      sources: { id: string; name: string; active: boolean; error: string }[];
+    }>(`/v/api/ext/sources/hongguo/remote?url=${encodeURIComponent(url)}&token=${encodeURIComponent(token)}`),
   addDrpySource: (value: { name?: string; rule: string }) =>
     request<{
       source: Source;

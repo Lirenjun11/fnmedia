@@ -59,9 +59,9 @@ async def body_json(request: Request) -> dict:
 def _version() -> str:
     try:
         version_file = Path(__file__).resolve().parent.parent / "VERSION"
-        return version_file.read_text(encoding="utf-8").strip() or "0.0.2.24"
+        return version_file.read_text(encoding="utf-8").strip() or "0.0.2.25"
     except OSError:
-        return "0.0.2.24"
+        return "0.0.2.25"
 
 
 def _public_config() -> dict:
@@ -166,6 +166,8 @@ async def add_hongguo_source(request: Request):
 
     只认 `/health` 自报 `service=hongguo-web` 的地址，避免把任意网址当成源；
     录入后它和普通片源一样参与搜索、详情、播放、账号授权与虚拟库源映射。
+    ``remote`` 可选：hongguo-web 里的数据源 id（红果/七猫/西饭…），带上后
+    该条目固定使用那个数据源；同一个部署可以录多条，各算一个独立片源。
     """
     guard(request)
     body = await body_json(request)
@@ -173,8 +175,9 @@ async def add_hongguo_source(request: Request):
     if not url.startswith(("http://", "https://")):
         return fail("地址必须以 http(s) 开头")
     token = str(body.get("token") or "").strip()[:200]
+    remote = str(body.get("remote") or "").strip()[:60]
     candidate = {
-        "id": hongguo.new_id(url),
+        "id": hongguo.new_id(url, remote),
         "name": str(body.get("name") or "").strip()[:60],
         "api": url,
         "kind": hongguo.KIND,
@@ -183,22 +186,50 @@ async def add_hongguo_source(request: Request):
         "from": "manual",
         "enabled": bool(body.get("enabled", True)),
     }
+    if remote:
+        candidate["remote"] = remote
     cfg = config.get()
     if any(s.get("id") == candidate["id"] for s in cfg["sources"]):
-        return fail("该地址已录入")
+        return fail("该地址已录入" if not remote
+                    else f"该服务的数据源 {remote} 已录入")
     probe = await hongguo.probe(request.app.state.src, candidate)
     if not probe.get("ok"):
         return fail(probe.get("message") or "连不上该红果服务")
     if not candidate["name"]:
         host = urllib.parse.urlparse(url).netloc or "hongguo"
-        candidate["name"] = f"红果（{host}）"
+        name = ""
+        if remote:
+            for row in await hongguo.remote_sources(request.app.state.src,
+                                                    candidate):
+                if row["id"] == remote:
+                    name = row["name"]
+                    break
+        candidate["name"] = name or (f"红果·{remote}" if remote
+                                     else f"红果（{host}）")
     if probe.get("version"):
         candidate["version"] = probe["version"]
     cfg["sources"].append(candidate)
     config.save(cfg)
     runtime.log(f"hongguo source added: {candidate['name']} "
+                f"remote={remote or '-'} "
                 f"v{probe.get('version') or '?'} active={probe.get('active') or '?'}")
     return ok({"source": candidate, "probe": probe})
+
+
+@router.get("/sources/hongguo/remote")
+async def list_hongguo_remote(request: Request):
+    """列出 hongguo-web 里的数据源，供录入页选择要接入哪一个。"""
+    guard(request)
+    url = request.query_params.get("url", "").strip().rstrip("/")
+    token = request.query_params.get("token", "").strip()[:200]
+    if not url.startswith(("http://", "https://")):
+        return fail("地址必须以 http(s) 开头")
+    probe_src = {"api": url, "token": token}
+    health = await hongguo.probe(request.app.state.src, probe_src)
+    if not health.get("ok"):
+        return fail(health.get("message") or "连不上该红果服务")
+    rows = await hongguo.remote_sources(request.app.state.src, probe_src)
+    return ok({"health": health, "sources": rows})
 
 
 @router.post("/sources/drpy")

@@ -21,7 +21,8 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
   const [keyword, setKeyword] = useState('');
   const [busy, setBusy] = useState('');
   const [form, setForm] = useState({ name: '', key: '', api: '', detail: '' });
-  const [hgForm, setHgForm] = useState({ name: '', api: '', token: '' });
+  const [hgForm, setHgForm] = useState({ name: '', api: '', token: '', remote: '' });
+  const [hgRemotes, setHgRemotes] = useState<{ id: string; name: string; active: boolean; error: string }[]>([]);
   const [jsForm, setJsForm] = useState({ name: '', rule: '' });
   const [pyForm, setPyForm] = useState({ name: '', code: '' });
   const jsFileRef = useRef<HTMLInputElement | null>(null);
@@ -129,14 +130,30 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
     });
   }
 
+  async function loadHgRemotes() {
+    await run('hg-remotes', async () => {
+      const endpoint = hgForm.api.trim();
+      if (!endpoint) throw new Error('请先填写红果服务地址');
+      const result = await api.hongguoRemoteSources(endpoint, hgForm.token.trim());
+      setHgRemotes(result.sources);
+      const act = result.sources.find((s) => s.active);
+      if (act && !hgForm.name.trim()) {
+        setHgForm((f) => ({ ...f, name: act.name }));
+      }
+      notify(`已获取 ${result.sources.length} 个数据源（当前启用：${result.health.active || '默认'}）`, 'ok');
+    });
+  }
+
   async function doAddHg() {
     await run('add-hg', async () => {
       const endpoint = hgForm.api.trim();
       if (!endpoint) throw new Error('请填写红果服务地址');
       const result = await api.addHongguoSource({
         name: hgForm.name.trim(), api: endpoint, token: hgForm.token.trim(),
+        remote: hgForm.remote.trim() || undefined,
       });
-      setHgForm({ name: '', api: '', token: '' });
+      setHgForm({ name: '', api: '', token: '', remote: '' });
+      setHgRemotes([]);
       setShowHg(false);
       notify(`红果服务已录入（v${result.probe.version || '?'}，当前源 ${result.probe.active || '默认'}），已启用`, 'ok');
       await refresh();
@@ -360,12 +377,32 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                        onChange={(e) => setHgForm((f) => ({ ...f, name: e.target.value }))} />
               </div>
               <div className="row end">
+                <button className="btn sm" disabled={busy === 'hg-remotes'}
+                        onClick={() => void loadHgRemotes()}>
+                  {busy === 'hg-remotes' ? '获取中…' : '获取数据源'}
+                </button>
                 <button className="btn primary sm" disabled={busy === 'add-hg'}
                         onClick={() => void doAddHg()}>
                   {busy === 'add-hg' ? '校验中…' : '录入'}
                 </button>
               </div>
             </div>
+            {hgRemotes.length > 0 && (
+              <div className="row">
+                <div className="grow">
+                  <label className="field">数据源（可选，默认用服务的当前启用源）</label>
+                  <select value={hgForm.remote}
+                          onChange={(e) => setHgForm((f) => ({ ...f, remote: e.target.value }))}>
+                    <option value="">跟随当前启用源</option>
+                    {hgRemotes.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}{s.active ? '（当前启用）' : ''}{s.error ? '（异常）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

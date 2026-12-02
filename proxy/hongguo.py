@@ -14,8 +14,14 @@
 列表项字段：``{id,title,cover,remarks,tags[],year,area,desc,score}``。
 
 播放：内置红果源的线路 ``flag`` 固定是 ``hg``，分集 id 直接喂 ``/api/stream``；
-JS 源（flag 不是 hg）要先调 ``/api/play`` 换地址，本适配层暂不接管，详情里
-会给出明确的「该线路暂不支持」提示，而不是塞一个播不出来的地址。
+第三方 JS 源（七猫/西饭等）的分集 id 是源站 CDN 直链（实测 m3u8），直接当
+最终地址用；其余形态给 ``hgplay://`` 占位，播放前会被识别并给出明确提示。
+
+多源：hongguo-web 里可切换数据源（内置红果 + 牛牛/七猫/西饭/星芽 + 导入
+JS 源）。fnmedia 源条目带 ``remote`` 字段（hongguo-web 的源 id）时，所有
+内容请求自动带 ``?source=<remote>``，一个 hongguo-web 部署可以拆成 fnmedia
+里的多个独立片源，各自参与搜索聚合、授权与换线菜单；不带 ``remote`` 的
+老条目行为不变（用 hongguo-web 的当前启用源）。
 """
 from __future__ import annotations
 
@@ -43,9 +49,19 @@ def base_url(source: dict | None) -> str:
     return str((source or {}).get("api") or "").strip().rstrip("/")
 
 
-def new_id(url: str) -> str:
-    """同一部署地址永远得到同一个源 id，重复录入会被识别成已存在。"""
-    return "hg_" + hashlib.md5(str(url or "").encode()).hexdigest()[:10]
+def new_id(url: str, remote: str = "") -> str:
+    """同一（地址, 数据源）永远得到同一个源 id，重复录入会被识别成已存在。
+
+    同一个 hongguo-web 部署可以拆出多个数据源（红果/七猫/西饭…），id 必须掺
+    ``remote``，否则第二次录入会被「该地址已录入」挡掉。
+    """
+    seed = f"{url}|{remote}" if remote else str(url or "")
+    return "hg_" + hashlib.md5(seed.encode()).hexdigest()[:10]
+
+
+def remote_id(source: dict | None) -> str:
+    """fnmedia 源条目对应的 hongguo-web 数据源 id（空 = 用它的当前启用源）。"""
+    return str((source or {}).get("remote") or "").strip()
 
 
 def _token(source: dict) -> str:
@@ -66,6 +82,10 @@ def _params(source: dict, params: dict | None) -> dict:
     if token:
         # 设置页的 TOKEN 既接受 Bearer 也接受 ?at=，媒体地址只能走 query。
         out["at"] = token
+    remote = remote_id(source)
+    if remote:
+        # 指定 hongguo-web 里的数据源；不传则用它的「当前启用源」。
+        out["source"] = remote
     return out
 
 
@@ -108,6 +128,23 @@ async def probe(client: httpx.AsyncClient, source: dict) -> dict:
     out["active"] = str(data.get("active") or "")
     if not out["ok"]:
         out["message"] = "服务自报不健康"
+    return out
+
+
+async def remote_sources(client: httpx.AsyncClient, source: dict) -> list[dict]:
+    """hongguo-web 里的数据源列表（内置红果 + JS 源），供录入页下拉选择。"""
+    data = await _get(client, source, "/api/sources")
+    out: list[dict] = []
+    for row in (data or {}).get("sources") or []:
+        if not isinstance(row, dict):
+            continue
+        sid = str(row.get("id") or "").strip()
+        if not sid:
+            continue
+        out.append({"id": sid,
+                    "name": str(row.get("name") or sid).strip(),
+                    "active": bool(row.get("active")),
+                    "error": str(row.get("lastError") or "").strip()})
     return out
 
 
@@ -402,10 +439,16 @@ def lines_of(source: dict, detail: dict) -> tuple[dict, bool]:
             ep_name = str(row.get("name") or f"第{len(eps) + 1}集").strip()
             if flag == _NATIVE_FLAG:
                 url = stream_url(source, eid)
+            elif eid.startswith(("http://", "https://")):
+                # 第三方 JS 源（七猫/西饭等）的分集 id 就是源站 CDN 直链
+                #（实测 m3u8），直接当最终地址用，不需要再调 /api/play。
+                url = eid
             else:
                 url = play_placeholder(source, flag, eid)
             eps.append(cms.Episode(title=ep_name, url=url,
-                                   direct=flag == _NATIVE_FLAG, headers={}))
+                                   direct=flag == _NATIVE_FLAG or
+                                   url.startswith(("http://", "https://")),
+                                   headers={}))
         if eps:
             lines[name] = eps
             native = native and flag == _NATIVE_FLAG
