@@ -26,7 +26,7 @@ def _ready(provider, name, line, title="同名剧"):
 
 def _pending(provider, name, vod_id="2", title="同名剧"):
     return cms.OnlineTitle(provider=provider, provider_name=name,
-                           vod_id=vod_id, title=title, type_name="短剧")
+                           vod_id=vod_id, title=title, type_name="电视剧")
 
 
 class MergeDeferredTest(unittest.TestCase):
@@ -324,6 +324,97 @@ class DetailBudgetTest(unittest.TestCase):
             return done["v"]
 
         self.assertTrue(asyncio.run(scenario()), "超时只能放弃等待，不能取消任务")
+
+
+class KindSplitTest(unittest.TestCase):
+    """同名不同作品不能合并：短剧 / 电影 / 剧集各成一张卡。"""
+
+    def _title(self, provider, type_name, year="", lines=None, vid="1",
+               name=""):
+        return cms.OnlineTitle(
+            provider=provider, provider_name=name or provider, vod_id=vid,
+            title="匆匆那年", year=year, type_name=type_name,
+            lines=lines if lines is not None else
+            {"线路": [cms.Episode("第1集",
+                                 f"https://{provider}.invalid/1.m3u8")]})
+
+    def test_short_drama_does_not_join_same_title_series(self):
+        merged = cms.merge_titles([
+            self._title("s_tv", "国产剧", "2014"),
+            self._title("hg_1", "短剧", "", lines={}, vid="9"),
+        ])
+        self.assertEqual(len(merged), 2, "同名短剧不能并进 2014 剧集")
+        kinds = sorted(cms.kind_of(t) for t in merged)
+        self.assertEqual(kinds, ["short", "tv"])
+        tv_card = next(t for t in merged if cms.kind_of(t) == "tv")
+        self.assertEqual(list(tv_card.lines), ["线路"])
+        self.assertEqual(tv_card.deferred, [], "短剧源不能挂在剧集卡的 deferred")
+
+    def test_movie_and_series_with_same_title_and_year_split(self):
+        merged = cms.merge_titles([
+            self._title("s_mv", "爱情片", "2014"),
+            self._title("s_tv", "国产剧", "2014"),
+        ])
+        self.assertEqual(len(merged), 2, "同名同年的电影与剧集是两部作品")
+        self.assertEqual(sorted(cms.kind_of(t) for t in merged),
+                         ["movie", "tv"])
+
+    def test_unknown_type_still_merges_with_single_kind(self):
+        """采集站不填类型的条目仍要并进去，否则同一部片子碎成两张卡。"""
+        merged = cms.merge_titles([
+            self._title("s_tv", "国产剧", "2014"),
+            self._title("s_x", "", "", lines={"线路": [
+                cms.Episode("第1集", "https://x.invalid/1.m3u8"),
+                cms.Episode("第2集", "https://x.invalid/2.m3u8")]}),
+        ])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(len(cms.line_names(merged[0])), 2)
+
+    def test_brief_carries_merge_version(self):
+        import fake
+        brief = fake.brief_of(self._title("s_tv", "国产剧", "2014"), "g" * 32)
+        self.assertEqual(brief["merge_v"], cms.MERGE_VERSION)
+        # 旧规则合并出来的缓存卡（没有版本号）必须被新搜索结果替换
+        store = cms.TitleStore()
+        store._register("g" * 32, {**brief, "merge_v": None}, False)
+        store._register("g" * 32, brief, False)
+        self.assertEqual(store.get("g" * 32)["merge_v"], cms.MERGE_VERSION)
+        # 反过来：老规则的数据不能把新卡覆盖回去
+        store._register("g" * 32, {**brief, "merge_v": None}, False)
+        self.assertEqual(store.get("g" * 32)["merge_v"], cms.MERGE_VERSION)
+
+    def test_expand_drops_mismatched_source(self):
+        """老卡里残留的短剧 deferred：补源时必须丢掉，不能变成换线路。"""
+        store = cms.TitleStore()
+        brief = fake_brief = {
+            "guid": "k" * 32, "provider": "s_tv", "provider_name": "本地",
+            "vod_id": "1", "title": "匆匆那年", "type_name": "国产剧",
+            "lines": {"线路": [{"title": "第1集", "url": "http://a.invalid/1.m3u8",
+                                "direct": True, "headers": {}}]},
+            "line_names": ["线路"], "line_sources": {"线路": "s_tv"},
+            "episodes": 1, "is_tv": True,
+            "deferred": [{"provider": "hg_1", "vod_id": "9",
+                          "provider_name": "红果短剧"}],
+        }
+        store.put_brief(fake_brief)
+        called = []
+
+        async def lines_of(request, provider, vod_id):
+            called.append(provider)
+            return {"m3u8": [{"title": "第1集", "url": "https://p.invalid/1.m3u8",
+                              "direct": True, "headers": {}}]}
+
+        request = SimpleNamespace(app=SimpleNamespace(
+            state=SimpleNamespace(store=store, src=None)))
+        with patch.object(appmod, "_source_lines", new=lines_of), \
+                patch.object(appmod.acl, "provider_allowed", return_value=True), \
+                patch.object(cms.hongguo, "find_source",
+                             side_effect=lambda pid: {"id": pid,
+                                                      "kind": cms.hongguo.KIND}
+                             if pid.startswith("hg_") else None):
+            out = asyncio.run(appmod._expand_deferred(request, dict(brief)))
+        self.assertEqual(called, [], "短剧源不该回源")
+        self.assertEqual(out["line_names"], ["线路"])
 
 
 if __name__ == "__main__":

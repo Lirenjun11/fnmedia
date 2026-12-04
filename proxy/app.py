@@ -1020,8 +1020,21 @@ async def _expand_deferred(request: Request, brief: dict) -> dict:
     # 直接返回 deferred=[]，一旦被写回 store，这个来源就永远从换线菜单里没了。
     allowed: list[dict] = []
     skipped: list[dict] = []
+    dropped: list[str] = []
     for d in pend:
-        (allowed if acl.provider_allowed(str(d.get("provider"))) else skipped).append(d)
+        provider = str(d.get("provider") or "")
+        if not acl.provider_allowed(provider):
+            skipped.append(d)
+            continue
+        if not cms.same_kind(brief, provider):
+            # 整源只出一种类型的（红果 = 全短剧）片名撞车也不是同一部片子：
+            # 《匆匆那年》剧集不能挂上同名短剧的线路，直接丢掉，别再重试。
+            dropped.append(provider)
+            continue
+        allowed.append(d)
+    if dropped:
+        runtime.log(f"deferred 类型不符已丢弃: {str(brief.get('title'))[:16]} "
+                    f"{sorted(set(dropped))}")
     if not allowed:
         return brief
     pend = allowed

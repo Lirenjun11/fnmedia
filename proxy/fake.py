@@ -197,16 +197,22 @@ def brief_of(t: cms.OnlineTitle, guid: str) -> dict:
         # 同名合并卡里还没补线路的来源（drpy / Python / 红果）：详情或起播时
         # 由 app._expand_deferred 补进 lines，线路名带「源名称：线路名」。
         "deferred": [dict(d) for d in (t.deferred or []) if isinstance(d, dict)],
+        # 合并规则版本：老规则合并出来的卡（比如把红果短剧混进同名剧集）会
+        # 因为版本不同被新搜索结果直接替换，不必等用户手动清缓存。
+        "merge_v": cms.MERGE_VERSION,
         "primary_ext": "mp4" if ".mp4" in first_url.lower() else "m3u8",
     }
 
 
 def search_card(b: dict) -> dict:
+    # 红果这类短剧和同名正剧是两部作品，列表里名字一模一样会让人以为
+    # 是同一条；后缀只影响搜索列表展示（详情页/豆瓣匹配仍用原始片名）。
+    note = b.get("remarks") or ("短剧" if cms.brief_kind(b) == "short" else "")
     return {
         "guid": b["guid"], "video_guid": video_guid(b["guid"]),
         "path": "", "runtime": 0, "lan": "zh-CN", "imdb_id": "", "trim_id": "",
         "tv_title": "", "parent_guid": "", "parent_title": "",
-        "title": TAG + b["title"] + (f" ·{b['remarks']}" if b.get("remarks") else ""),
+        "title": TAG + b["title"] + (f" ·{note}" if note else ""),
         "type": "TV" if b.get("is_tv") else "Movie",
         "genres": [], "poster": poster_path(b.get("poster", "")),
         "poster_width": 0, "poster_height": 0, "is_favorite": 0,

@@ -76,10 +76,64 @@ class OnlineTitle:
 
 
 _TV_WORDS = ("电视剧", "连续剧", "日剧", "韩剧", "美剧", "英剧", "泰剧", "国剧",
-             "日本剧", "韩国剧", "欧美剧", "海外剧", "港台剧", "动漫", "番剧",
-             "动画剧", "综艺", "短剧")
+             "国产剧", "港剧", "台剧", "日本剧", "韩国剧", "欧美剧", "海外剧",
+             "港台剧", "动漫", "番剧", "动画剧", "综艺", "短剧")
 _MOVIE_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "爱情片", "科幻片",
                 "恐怖片", "纪录片")
+# 短剧单独成类：红果这类源全是短剧，片名又常和正经剧重名（《匆匆那年》
+# 就有 2014 剧集 + 同名短剧），按「同名即合并」会把短剧线路混进正剧。
+_SHORT_WORDS = ("短剧", "微短剧", "竖屏剧", "小程序剧")
+
+# 合并规则版本：卡上带这个号，规则改了以后旧卡（含落盘缓存）直接作废重建，
+# 否则用户本地还留着按老规则合并的错线路。
+MERGE_VERSION = 2
+
+
+def kind_of(t: OnlineTitle) -> str:
+    """观影类型：``short`` 短剧 / ``movie`` 电影 / ``tv`` 剧集 / ``""`` 信息不足。
+
+    分集数比类型名更可信：采集站常把剧集标成「电影」，但有几十集的必然是剧；
+    电影几乎都是单集。先看分集，再看类型词。
+    """
+    typ = t.type_name or ""
+    if any(w in typ for w in _SHORT_WORDS):
+        return "short"
+    if episode_count(t) > 1:
+        return "tv"
+    if any(w in typ for w in _MOVIE_WORDS):
+        return "movie"
+    if any(w in typ for w in _TV_WORDS):
+        return "tv"
+    return ""
+
+
+def brief_kind(brief: dict) -> str:
+    """卡片 brief 的观影类型（规则同 ``kind_of``），补源时用来校验是否同一作品。"""
+    typ = str((brief or {}).get("type_name") or "")
+    if any(w in typ for w in _SHORT_WORDS):
+        return "short"
+    if int((brief or {}).get("episodes") or 0) > 1:
+        return "tv"
+    if any(w in typ for w in _MOVIE_WORDS):
+        return "movie"
+    if any(w in typ for w in _TV_WORDS):
+        return "tv"
+    return ""
+
+
+def source_kind(provider: str) -> str:
+    """整个源只出一种类型的（红果 = 全短剧）返回它，其余返回空。"""
+    source = hongguo.find_source(str(provider or ""))
+    return "short" if source and hongguo.enabled(source) else ""
+
+
+def same_kind(brief: dict, provider: str) -> bool:
+    """这个来源和这张卡是不是同一类作品（防红果短剧并进同名剧集）。"""
+    want = brief_kind(brief)
+    got = source_kind(provider)
+    if not want or not got:
+        return True
+    return want == got
 
 
 def is_tv(t: OnlineTitle) -> bool:
@@ -251,8 +305,44 @@ def _merge_bucket(bucket: list[OnlineTitle]) -> list[OnlineTitle]:
 
 
 
+def _kind_buckets(bucket: list[OnlineTitle]) -> list[list[OnlineTitle]]:
+    """按观影类型再切一刀：短剧 / 电影 / 剧集是不同作品，不能共用一条线路表。
+
+    信息不足（type_name 空、又没分集）的条目跟着唯一的那一类走——采集站
+    经常不填类型，硬拆会让同一部片子碎成几张卡；但只要有明确的短剧混进来，
+    短剧必须单独成卡。
+    """
+    known: dict[str, list[OnlineTitle]] = {}
+    unknown: list[OnlineTitle] = []
+    for t in bucket:
+        kind = kind_of(t)
+        if kind:
+            known.setdefault(kind, []).append(t)
+        else:
+            unknown.append(t)
+    if not known:
+        return [bucket]
+    if len(known) == 1:
+        return [next(iter(known.values())) + unknown]
+    out: list[list[OnlineTitle]] = []
+    long_kinds = [k for k in known if k != "short"]
+    for kind, items in known.items():
+        # 电影 / 剧集 / 短剧同时出现时，信息不足的只往「唯一的长片类型」并；
+        # 有两种长片类型（电影 + 剧集）时它没有依据，单独成卡，宁多不混。
+        if unknown and kind != "short" and len(long_kinds) == 1:
+            items = items + unknown
+        out.append(items)
+    if unknown and len(long_kinds) > 1:
+        out.append(unknown)
+    return out
+
+
 def merge_titles(titles: list[OnlineTitle]) -> list[OnlineTitle]:
-    """同名影片跨源合并为一张卡，线路名带上来源前缀。"""
+    """同名影片跨源合并为一张卡，线路名带上来源前缀。
+
+    先按片名、再按年份、最后按观影类型分桶：同名不同作品的（《匆匆那年》
+    2014 电影 / 2014 剧集 / 红果同名短剧）必须各成一张卡。
+    """
     groups: dict[str, list[OnlineTitle]] = {}
     for t in titles:
         groups.setdefault(_norm_title(t.title), []).append(t)
@@ -269,7 +359,8 @@ def merge_titles(titles: list[OnlineTitle]) -> list[OnlineTitle]:
         else:
             buckets = [group]
         for bucket in buckets:
-            out.extend(_merge_bucket(bucket))
+            for part in _kind_buckets(bucket):
+                out.extend(_merge_bucket(part))
     return out
 
 
@@ -632,6 +723,12 @@ class TitleStore:
         old = self._items.get(guid)
         if not isinstance(old, dict):
             return brief
+        old_v = int(old.get("merge_v") or 0)
+        new_v = int(brief.get("merge_v") or 0)
+        if new_v != old_v:
+            # 合并规则换版本：新规则的卡直接替换旧的（旧卡可能把同名短剧的
+            # 线路混进正剧）；反过来旧版本数据不能把新卡覆盖回去。
+            return brief if new_v > old_v else old
         # 不分账号：分类页缓存为了省内存不带分集地址，命中缓存后返回的是
         # 无线路的条目，不能把 store 里已补好的可播条目覆盖成“不能播”。
         if old.get("lines") and not brief.get("lines"):

@@ -559,6 +559,10 @@ def _pick_match(meta: dict, titles: list[cms.OnlineTitle]) -> cms.OnlineTitle | 
     year = str(meta.get("year") or "")[:4]
     best, best_score = None, 0.0
     for title in titles:
+        # 榜单是豆瓣的电影/剧集榜，永远不会有短剧；同名短剧（红果里的
+        # 《匆匆那年》）绑上去就是播错片，直接排除。
+        if cms.source_kind(title.provider) == "short":
+            continue
         name = cms.norm_title(title.title)
         if not name:
             continue
