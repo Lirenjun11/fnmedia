@@ -183,6 +183,9 @@ async def access_log(request: Request, call_next):
         acl.reset(ident_token)
     if path.endswith("/task/running") or path.startswith("/v/api/ext/logs"):
         return resp
+    if path.endswith("/_ext/healthz"):
+        # 巡检 2 秒一次，刷屏会把真正的接口流水挤出内存日志窗口。
+        return resp
     if "/sys/img/" in path:
         if resp.status_code >= 400 or "online/" in path:
             runtime.log(f"{request.method} {path} -> {resp.status_code}")
@@ -1555,7 +1558,15 @@ async def media_range_route(file_hash: str, request: Request):
         # 必须流式：本地片库的 media/range 是「整部片子一个响应」，
         # 走 _passthrough（resp.content 全量进内存）会把整部影片读进 RSS，
         # 播放器在读完前拿不到一个字节（表现为一直转圈、NAS 内存飙升/换页）。
-        return await _passthrough_stream(request)
+        resp = await _passthrough_stream(request)
+        print(f"[dbg] range pass {resp.status_code} "
+              f"ct={resp.headers.get('content-type')} "
+              f"cl={resp.headers.get('content-length')} "
+              f"cr={resp.headers.get('content-range')} "
+              f"range={request.headers.get('range')!r} "
+              f"auth={'y' if request.headers.get('authorization') else 'n'} "
+              f"q={str(request.url.query)[:80]!r}", flush=True)
+        return resp
     guid, index, mg = ref["guid"], ref["index"], ref["media"]
     brief = _brief(store, guid)
     if not brief:

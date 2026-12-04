@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from collections import deque
 
-LOGS: deque = deque(maxlen=200)
+LOGS: deque = deque(maxlen=400)
 STARTED_AT = time.time()
 
 
@@ -13,4 +13,4 @@ def log(message: str) -> None:
 
 
 def recent(limit: int = 100) -> list[dict]:
-    return list(LOGS)[-max(1, min(limit, 200)):]
+    return list(LOGS)[-max(1, min(limit, 400)):]

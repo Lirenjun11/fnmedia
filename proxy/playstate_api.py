@@ -180,7 +180,10 @@ async def play_record(request: Request):
     canonical, index, episode = _play_identity(store, body)
     brief = store.get(canonical) if canonical else None
     if not brief:
-        return await _passthrough(request)
+        resp = await _passthrough(request)
+        print(f"[dbg] record pass {resp.status_code} keys={sorted(body)[:8]} "
+              f"body={str(getattr(resp, 'body', b''))[:140]}", flush=True)
+        return resp
     meta = hls.get_playlist_meta((canonical, 0, index)) or {}
     playstate.record({**body, "item_guid": canonical,
                       "episode_guid": episode}, brief,
@@ -217,6 +220,43 @@ async def play_record_del(request: Request):
     return JSONResponse({"code": 0, "msg": "", "data": True})
 
 
+_HISTORY_TIME_KEYS = ("update_time", "updated_at", "update_at", "last_time",
+                      "time", "create_time", "mtime", "ts", "_updated_at")
+
+
+def _row_time(row: dict) -> float:
+    """取一行记录的「最后观看时间」（Unix 秒），取不到返回 0。"""
+    for key in _HISTORY_TIME_KEYS:
+        try:
+            value = float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 1e12:          # 毫秒时间戳
+            value /= 1000.0
+        if 1e9 < value < 2e9:     # 合理的 Unix 秒（2001-2033）
+            return value
+    return 0.0
+
+
+def _merge_history(pairs: list, local: list) -> list:
+    """把虚拟条目历史与官方本地历史合成一列，按最近观看倒序。
+
+    客户端「继续观看」只渲染首屏若干条。以前是 ``cards + local``，本地记录
+    永远排在最后，虚拟记录一多就把「刚看完的这部本地影片」挤出可见范围，
+    表现就是「退出播放后继续观看里没有它」。能拿到时间戳就按时间混排；
+    拿不到可靠时间戳时本地记录排前面——宁可压虚拟记录，也不能让本地记录消失。
+
+    ``pairs`` 是 ``(时间戳, 卡片)``；本地行一律 ``(None, 行)`` 传进来。
+    """
+    local_pairs = [(_row_time(row) or None, row) for row in local]
+    merged = list(pairs) + local_pairs
+    if local and all(stamp for stamp, _ in merged):
+        merged.sort(key=lambda item: item[0] or 0, reverse=True)
+    elif local:
+        merged = local_pairs + list(pairs)
+    return [row for _, row in merged]
+
+
 @router.get("/v/api/v1/play/list")
 async def play_list(request: Request):
     local = await _passthrough(request)
@@ -226,7 +266,8 @@ async def play_list(request: Request):
         return local
     if not isinstance(local_items, list):
         local_items = []
-    cards = []
+    ua = _ua(request)
+    cards, stamps = [], []
     missing = 0
     for guid, rec in playstate.history_records():
         brief = request.app.state.store.get(guid)
@@ -242,17 +283,25 @@ async def play_list(request: Request):
         meta = tmdb.cached(brief)
         if meta is None:
             tmdb.prefetch_brief(brief)
-        cards.append(fake.history_card(brief, rec, meta))
+        card = fake.history_card(brief, rec, meta)
+        stamps.append(_row_time(card))
+        card.pop("_updated_at", None)
+        cards.append(card)
     if missing:
         runtime.log(f"play/list: {missing} 条历史无可播放数据（缓存缺失或源已删除）")
-    cards.sort(key=lambda row: row.get("_updated_at", 0), reverse=True)
-    for row in cards:
-        row.pop("_updated_at", None)
-    cards = fake.normalize_cards(cards, _ua(request))
     online_guids = {row.get("guid") for row in cards}
     local_only = [row for row in local_items
                   if isinstance(row, dict) and row.get("guid") not in online_guids]
-    return JSONResponse({"code": 0, "msg": "", "data": cards + local_only},
+    cards = fake.normalize_cards(cards, ua)
+    # normalize_card 对 TV 端只留白名单字段（会洗掉官方本地行），所以只洗虚拟卡。
+    merged = _merge_history(list(zip(stamps, cards)), local_only)
+    if local_only:
+        print(f"[dbg] play/list local keys={sorted(local_only[0])}", flush=True)
+    print(f"[dbg] play/list local={len(local_items)} online={len(cards)} "
+          f"missing={missing} out={len(merged)} "
+          f"lg={[str(r.get('guid') or r.get('item_guid'))[:8] for r in local_items[:5]]} "
+          f"auth={'y' if request.headers.get('authorization') else 'n'}", flush=True)
+    return JSONResponse({"code": 0, "msg": "", "data": merged},
                         headers={"Content-Type": "application/json; charset=utf-8"})
 
 

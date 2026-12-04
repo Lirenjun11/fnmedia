@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import time
+
 import httpx
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
@@ -70,14 +72,47 @@ async def stream(request: Request, client: httpx.AsyncClient) -> StreamingRespon
                                content=(await request.body()) or None)
     resp = await client.send(req, stream=True)
     headers = _out_headers(resp, keep_length=True)
+    started = time.monotonic()
+    path = request.url.path
+    media = "/media" in path
 
     async def body_iter():
+        sent = 0
+        read_s = 0.0     # 等上游吐数据的时间
+        write_s = 0.0    # 交给客户端后到它再来要下一块的时间
+        it = resp.aiter_bytes(262144).__aiter__()
+        report = started
         try:
-            async for chunk in resp.aiter_bytes(65536):
+            while True:
+                tick = time.monotonic()
+                try:
+                    chunk = await it.__anext__()
+                except StopAsyncIteration:
+                    break
+                now = time.monotonic()
+                read_s += now - tick
+                sent += len(chunk)
                 yield chunk
+                write_s += time.monotonic() - now
+                if media and time.monotonic() - report > 5:
+                    report = time.monotonic()
+                    print(f"[dbg] stream tick {path} bytes={sent} "
+                          f"read={read_s:.1f}s write={write_s:.1f}s", flush=True)
         finally:
+            if media:
+                # read/write 拆分是为了区分「上游慢」和「客户端收得慢」：
+                # 两者都会表现为总时长很长，但修法完全相反。
+                print(f"[dbg] stream end {path} {resp.status_code} "
+                      f"bytes={sent} {time.monotonic() - started:.1f}s "
+                      f"read={read_s:.1f}s write={write_s:.1f}s",
+                      flush=True)
             await resp.aclose()
 
+    if media:
+        print(f"[dbg] stream start {path} {resp.status_code} "
+              f"cl={resp.headers.get('content-length')} "
+              f"cr={resp.headers.get('content-range')} "
+              f"range={request.headers.get('range')!r}", flush=True)
     return StreamingResponse(body_iter(), status_code=resp.status_code,
                              headers=headers,
                              media_type=headers.get("content-type"))

@@ -391,5 +391,51 @@ class PlayStateIsolationTest(unittest.TestCase):
                 playstate_acl.reset(token)
 
 
+class HistoryMergeTest(unittest.TestCase):
+    """继续观看列表里，官方本地记录不许被虚拟记录挤到看不见的位置。"""
+
+    def setUp(self):
+        cfg = config.get()
+        cfg["playstate"] = {}
+        config.save(cfg)
+        playstate.reset()
+        playstate.load()
+
+    def test_local_rows_not_pushed_to_tail_without_stamps(self):
+        cards = [(1700000000.0 + i, {"guid": f"v{i}"}) for i in range(25)]
+        local = [{"guid": "local", "path": "/vol2/a.mkv"}]
+        merged = playstate_api._merge_history(cards, local)
+        self.assertEqual(merged[0]["guid"], "local")
+        self.assertEqual(len(merged), 26)
+
+    def test_sorted_by_watch_time_when_available(self):
+        cards = [(1700000000.0, {"guid": "old"}), (1700003000.0, {"guid": "new"})]
+        local = [{"guid": "local", "update_time": 1700002000}]
+        merged = playstate_api._merge_history(cards, local)
+        self.assertEqual([r["guid"] for r in merged], ["new", "local", "old"])
+
+    def test_row_time_accepts_milliseconds_and_rejects_position(self):
+        self.assertEqual(playstate_api._row_time({"update_time": 1796366565}), 1796366565.0)
+        self.assertEqual(playstate_api._row_time({"updated_at": 1796366565000}), 1796366565.0)
+        # ts 是播放进度（秒），不是时间戳，不能当时间用。
+        self.assertEqual(playstate_api._row_time({"ts": 2464}), 0.0)
+
+    def test_tv_client_keeps_local_row_fields(self):
+        """TV 端 normalize 只留白名单字段，官方本地行不能被洗掉。"""
+        async def local_list(*_a, **_k):
+            return JSONResponse({"code": 0, "msg": "", "data": [
+                {"guid": "local1", "path": "/vol2/a.mkv", "ts": 10,
+                 "item_guid": "local1"}]})
+
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            with patch.object(playstate_api, "_passthrough", new=local_list):
+                resp = client.get("/v/api/v1/play/list",
+                                  headers={"user-agent": "com.trim.tv/1.2.0"})
+        row = resp.json()["data"][0]
+        self.assertEqual(row["path"], "/vol2/a.mkv")
+        self.assertEqual(row["ts"], 10)
+
+
 if __name__ == "__main__":
     unittest.main()
