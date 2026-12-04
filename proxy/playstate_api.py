@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import time
 import urllib.parse
+from contextlib import closing
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+import borrow
 import fake
 import hls
 import playcache
@@ -180,10 +185,8 @@ async def play_record(request: Request):
     canonical, index, episode = _play_identity(store, body)
     brief = store.get(canonical) if canonical else None
     if not brief:
-        resp = await _passthrough(request)
-        print(f"[dbg] record pass {resp.status_code} keys={sorted(body)[:8]} "
-              f"body={str(getattr(resp, 'body', b''))[:140]}", flush=True)
-        return resp
+        # 本地片库条目：记录由官方自己写，原样转发。
+        return await _passthrough(request)
     meta = hls.get_playlist_meta((canonical, 0, index)) or {}
     playstate.record({**body, "item_guid": canonical,
                       "episode_guid": episode}, brief,
@@ -220,12 +223,17 @@ async def play_record_del(request: Request):
     return JSONResponse({"code": 0, "msg": "", "data": True})
 
 
-_HISTORY_TIME_KEYS = ("update_time", "updated_at", "update_at", "last_time",
-                      "time", "create_time", "mtime", "ts", "_updated_at")
+_HISTORY_TIME_KEYS = ("watched_ts", "update_time", "updated_at", "update_at",
+                      "last_time", "create_time", "mtime", "time", "ts",
+                      "_updated_at")
 
 
 def _row_time(row: dict) -> float:
-    """取一行记录的「最后观看时间」（Unix 秒），取不到返回 0。"""
+    """取一行记录的「最后观看时间」（Unix 秒），取不到返回 0。
+
+    注意官方本地行里的 ``ts`` 是**播放进度秒数**（如 2012），不是时间戳；
+    量级校验会把它挡掉。真正的观看时间要靠 ``watched_ts`` 或查库兜底。
+    """
     for key in _HISTORY_TIME_KEYS:
         try:
             value = float(row.get(key) or 0)
@@ -238,17 +246,63 @@ def _row_time(row: dict) -> float:
     return 0.0
 
 
-def _merge_history(pairs: list, local: list) -> list:
+_OFFICIAL_TIME_TTL = 10.0
+_official_times: tuple[float, dict] | None = None
+
+
+def _official_watch_times() -> dict[str, float]:
+    """本地条目的「最后观看时间」：官方列表接口不返回 update_time，只能只读查库。
+
+    返回 ``{guid: Unix 秒}``。查不到/查库失败一律返回 ``{}``，让调用方降级为
+    「本地记录排前面」的旧行为——不能因为查库失败把整张列表拖垮。
+    结果缓存 10 秒，避免客户端连翻几页时反复开库。
+    """
+    global _official_times
+    now = time.monotonic()
+    if _official_times and now - _official_times[0] < _OFFICIAL_TIME_TTL:
+        return _official_times[1]
+    out: dict[str, float] = {}
+    try:
+        directory = borrow._db_dir()
+        if directory:
+            with closing(borrow._connect(
+                    os.path.join(directory, "trimmedia.db"))) as conn:
+                for row in conn.execute(
+                        "SELECT item_guid, MAX(update_time) FROM item_user_play "
+                        "GROUP BY item_guid"):
+                    try:
+                        value = float(row[1] or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if value > 1e12:
+                        value /= 1000.0
+                    if 1e9 < value < 2e9:
+                        out[str(row[0])] = value
+    except (sqlite3.Error, OSError, AttributeError):
+        out = {}
+    _official_times = (now, out)
+    return out
+
+
+def _merge_history(pairs: list, local: list,
+                   times: dict | None = None) -> list:
     """把虚拟条目历史与官方本地历史合成一列，按最近观看倒序。
 
     客户端「继续观看」只渲染首屏若干条。以前是 ``cards + local``，本地记录
-    永远排在最后，虚拟记录一多就把「刚看完的这部本地影片」挤出可见范围，
-    表现就是「退出播放后继续观看里没有它」。能拿到时间戳就按时间混排；
-    拿不到可靠时间戳时本地记录排前面——宁可压虚拟记录，也不能让本地记录消失。
+    永远排在最后，虚拟记录一多就把「刚看完的这部本地影片」挤出可见范围。
+    现在按最近观看时间混排；``times`` 是官方库补来的本地条目时间戳
+    （官方接口行本身不带 update_time）。全都拿不到时间时才退化为
+    「本地记录排前面」——宁可压虚拟记录，也不能让本地记录消失。
 
-    ``pairs`` 是 ``(时间戳, 卡片)``；本地行一律 ``(None, 行)`` 传进来。
+    ``pairs`` 是 ``(时间戳, 卡片)``；本地行的时间戳在这里现算。
     """
-    local_pairs = [(_row_time(row) or None, row) for row in local]
+    known = times or {}
+    local_pairs = []
+    for row in local:
+        stamp = (_row_time(row)
+                 or known.get(str(row.get("guid") or ""))
+                 or None)
+        local_pairs.append((stamp, row))
     merged = list(pairs) + local_pairs
     if local and all(stamp for stamp, _ in merged):
         merged.sort(key=lambda item: item[0] or 0, reverse=True)
@@ -294,13 +348,10 @@ async def play_list(request: Request):
                   if isinstance(row, dict) and row.get("guid") not in online_guids]
     cards = fake.normalize_cards(cards, ua)
     # normalize_card 对 TV 端只留白名单字段（会洗掉官方本地行），所以只洗虚拟卡。
-    merged = _merge_history(list(zip(stamps, cards)), local_only)
+    merged = _merge_history(list(zip(stamps, cards)), local_only,
+                            _official_watch_times() if local_only else None)
     if local_only:
-        print(f"[dbg] play/list local keys={sorted(local_only[0])}", flush=True)
-    print(f"[dbg] play/list local={len(local_items)} online={len(cards)} "
-          f"missing={missing} out={len(merged)} "
-          f"lg={[str(r.get('guid') or r.get('item_guid'))[:8] for r in local_items[:5]]} "
-          f"auth={'y' if request.headers.get('authorization') else 'n'}", flush=True)
+        runtime.log(f"play/list: 本地 {len(local_only)} 条 + 在线 {len(cards)} 条")
     return JSONResponse({"code": 0, "msg": "", "data": merged},
                         headers={"Content-Type": "application/json; charset=utf-8"})
 

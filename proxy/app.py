@@ -1559,13 +1559,11 @@ async def media_range_route(file_hash: str, request: Request):
         # 走 _passthrough（resp.content 全量进内存）会把整部影片读进 RSS，
         # 播放器在读完前拿不到一个字节（表现为一直转圈、NAS 内存飙升/换页）。
         resp = await _passthrough_stream(request)
-        print(f"[dbg] range pass {resp.status_code} "
-              f"ct={resp.headers.get('content-type')} "
-              f"cl={resp.headers.get('content-length')} "
-              f"cr={resp.headers.get('content-range')} "
-              f"range={request.headers.get('range')!r} "
-              f"auth={'y' if request.headers.get('authorization') else 'n'} "
-              f"q={str(request.url.query)[:80]!r}", flush=True)
+        if resp.status_code >= 400:
+            runtime.log(f"媒体透传失败 {resp.status_code} "
+                        f"range={request.headers.get('range')!r} "
+                        f"auth={'y' if request.headers.get('authorization') else 'n'} "
+                        f"q={str(request.url.query)[:80]!r}")
         return resp
     guid, index, mg = ref["guid"], ref["index"], ref["media"]
     brief = _brief(store, guid)

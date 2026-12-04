@@ -420,6 +420,21 @@ class HistoryMergeTest(unittest.TestCase):
         # ts 是播放进度（秒），不是时间戳，不能当时间用。
         self.assertEqual(playstate_api._row_time({"ts": 2464}), 0.0)
 
+    def test_row_time_uses_watched_ts(self):
+        """官方本地行不带 update_time，观看时间只能看 watched_ts。"""
+        self.assertEqual(playstate_api._row_time(
+            {"guid": "x", "ts": 2012, "watched_ts": 1796367732}), 1796367732.0)
+
+    def test_official_times_interleave_local_rows(self):
+        """接口行无时间戳时，用官方库补来的 update_time 参与混排。"""
+        cards = [(1700000000.0, {"guid": "v_old"}),
+                 (1700009000.0, {"guid": "v_new"})]
+        local = [{"guid": "L1", "ts": 100}, {"guid": "L2", "ts": 20}]
+        merged = playstate_api._merge_history(
+            cards, local, {"L1": 1700005000.0, "L2": 1700008000.0})
+        self.assertEqual([r["guid"] for r in merged],
+                         ["v_new", "L2", "L1", "v_old"])
+
     def test_tv_client_keeps_local_row_fields(self):
         """TV 端 normalize 只留白名单字段，官方本地行不能被洗掉。"""
         async def local_list(*_a, **_k):

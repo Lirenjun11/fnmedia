@@ -7,6 +7,8 @@ import httpx
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 
+import runtime
+
 _HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host",
@@ -81,7 +83,6 @@ async def stream(request: Request, client: httpx.AsyncClient) -> StreamingRespon
         read_s = 0.0     # 等上游吐数据的时间
         write_s = 0.0    # 交给客户端后到它再来要下一块的时间
         it = resp.aiter_bytes(262144).__aiter__()
-        report = started
         try:
             while True:
                 tick = time.monotonic()
@@ -94,25 +95,18 @@ async def stream(request: Request, client: httpx.AsyncClient) -> StreamingRespon
                 sent += len(chunk)
                 yield chunk
                 write_s += time.monotonic() - now
-                if media and time.monotonic() - report > 5:
-                    report = time.monotonic()
-                    print(f"[dbg] stream tick {path} bytes={sent} "
-                          f"read={read_s:.1f}s write={write_s:.1f}s", flush=True)
         finally:
-            if media:
-                # read/write 拆分是为了区分「上游慢」和「客户端收得慢」：
-                # 两者都会表现为总时长很长，但修法完全相反。
-                print(f"[dbg] stream end {path} {resp.status_code} "
-                      f"bytes={sent} {time.monotonic() - started:.1f}s "
-                      f"read={read_s:.1f}s write={write_s:.1f}s",
-                      flush=True)
+            spent = time.monotonic() - started
+            # 只在真的慢时留证据：read 大 = 上游/磁盘慢，write 大 = 客户端
+            # 收得慢（网络或播放器缓冲）。两者症状一样、修法相反，所以拆开记。
+            if media and spent > 8 and sent >= 4 << 20:
+                rate = sent / spent / 1048576
+                runtime.log(f"media/slow {path.rsplit('/', 1)[-1][:8]} "
+                            f"{sent / 1048576:.0f}MB {spent:.1f}s "
+                            f"({rate:.2f}MB/s) read={read_s:.1f}s "
+                            f"write={write_s:.1f}s")
             await resp.aclose()
 
-    if media:
-        print(f"[dbg] stream start {path} {resp.status_code} "
-              f"cl={resp.headers.get('content-length')} "
-              f"cr={resp.headers.get('content-range')} "
-              f"range={request.headers.get('range')!r}", flush=True)
     return StreamingResponse(body_iter(), status_code=resp.status_code,
                              headers=headers,
                              media_type=headers.get("content-type"))
