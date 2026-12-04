@@ -1,11 +1,15 @@
 """Douban metadata enrichment (optional, disabled by default).
 
-Queries the Douban subject-suggest endpoint only for the title the user
-opened, and upgrades the portrait poster to the large variant. Falls back
-silently and never provides any media source.
+两跳取数：``subject_suggest`` 把标题解析成 subject id，再用移动端 rexxar
+JSON 接口一次拿到简介 / 分类 / 主演 / 导演 / 海报 / 剧照。两者都靠
+``Referer`` 过防盗链——rexxar 缺 Referer 直接回 400，不带豆瓣 Referer 的
+图片则回 418，所以这里必须伪造移动端 UA 与对应条目页的 Referer。
+
+只补元数据，不提供任何片源；任何失败都静默降级，绝不阻塞详情页。
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
@@ -14,17 +18,18 @@ import unicodedata
 import httpx
 
 _SUGGEST = "https://movie.douban.com/j/subject_suggest"
-_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Referer": "https://movie.douban.com/",
-}
+_REXXAR = "https://m.douban.com/rexxar/api/v2/{kind}/{sid}"
+_UA_MOBILE = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 "
+              "Mobile/15E148 Safari/604.1")
 _PUNCT_RE = re.compile(r"[\s·・：:，,。.．\-—_（）()\[\]【】'\"！!?？~～]+")
+_SUBJECT_RE = re.compile(r"/(movie|tv)/subject/(\d+)")
 _LOCK = threading.Lock()
-_CACHE = {}
-_OK_TTL = 86400.0
-_FAIL_TTL = 600.0
-_TIMEOUT = 2.0
+_CACHE: dict = {}
+_OK_TTL = 86400.0          # 命中的元数据留 1 天（豆瓣条目很少变）
+_FAIL_TTL = 600.0          # 未命中只负缓存 10 分钟，避免把偶发失败锁死
+_TIMEOUT = 2.5
+_STILLS = 3                # 剧照最多取几张（详情页只用第一张做横版背景）
 
 
 def _norm(text) -> str:
@@ -32,54 +37,175 @@ def _norm(text) -> str:
     return _PUNCT_RE.sub("", s)
 
 
-def _large(img: str) -> str:
-    return str(img or "").replace("/s_ratio_poster/", "/l_ratio_poster/")
-
-
 def _year_of(entry: dict):
     value = str(entry.get("year") or "")
     return int(value[:4]) if value[:4].isdigit() else None
 
 
-async def enrich_poster(client: httpx.AsyncClient, detail: dict, title, year) -> dict:
-    keyword = _norm(title) + "|" + str(year or "")
+def _kind_of(entry: dict, is_tv: bool) -> tuple[str, str]:
+    """从 suggest 条目里取 (kind, subject_id)：优先解析 url，退回 type 推断。"""
+    hit = _SUBJECT_RE.search(str(entry.get("url") or ""))
+    if hit:
+        return hit.group(1), hit.group(2)
+    sid = str(entry.get("id") or "").strip()
+    if not sid.isdigit():
+        return "", ""
+    kind = "tv" if str(entry.get("type") or "").lower() in ("tv", "show") \
+        else ("tv" if is_tv else "movie")
+    return kind, sid
+
+
+def _match(entries, title: str, year) -> dict | None:
+    """按标题（去标点）+ 年份 ±1 匹配，宁缺勿错。"""
+    want = _norm(title)
+    if not want:
+        return None
+    try:
+        year_num = int(str(year or "")[:4])
+    except (TypeError, ValueError):
+        year_num = None
+    fallback = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if _norm(entry.get("title")) != want:
+            continue
+        official = _year_of(entry)
+        if year_num and official and abs(official - year_num) > 1:
+            continue
+        if year_num and official == year_num:
+            return entry
+        fallback = fallback or entry
+    return fallback
+
+
+def _runtime_of(durations) -> int:
+    for value in durations or []:
+        hit = re.search(r"(\d+)\s*分钟", str(value or ""))
+        if hit:
+            return int(hit.group(1))
+    return 0
+
+
+def _still(image) -> str:
+    """剧照取 large；部分 CDN 回的是带签名参数的 URL，原样保留。"""
+    if not isinstance(image, dict):
+        return ""
+    for key in ("large", "normal", "raw"):
+        url = str((image.get(key) or {}).get("url") or "")
+        if url.startswith("http"):
+            return url
+    return ""
+
+
+def _to_meta(row: dict, stills: list) -> dict:
+    """rexxar 行 -> fake.detail_item 认得的 meta 结构（与 TMDB 同名）。"""
+    pic = row.get("pic") if isinstance(row.get("pic"), dict) else {}
+    rating = row.get("rating") if isinstance(row.get("rating"), dict) else {}
+    cast = [{"name": str(a.get("name") or "").strip()}
+            for a in (row.get("actors") or [])
+            if isinstance(a, dict) and str(a.get("name") or "").strip()]
+    directors = [str(d.get("name") or "").strip()
+                 for d in (row.get("directors") or [])
+                 if isinstance(d, dict) and str(d.get("name") or "").strip()]
+    try:
+        vote = float(rating.get("value") or 0)
+    except (TypeError, ValueError):
+        vote = 0.0
+    return {
+        "overview": str(row.get("intro") or "").strip(),
+        "genres": [str(g).strip() for g in (row.get("genres") or []) if str(g).strip()],
+        "cast": cast[:8],
+        "director": " / ".join(directors[:3]),
+        "poster": str(pic.get("large") or ""),
+        "backdrop": stills[0] if stills else "",
+        "stills": stills,
+        "release_date": str(row.get("year") or ""),
+        "runtime": _runtime_of(row.get("durations")),
+        "vote_average": vote or "",
+        "original_title": str(row.get("original_title") or ""),
+        "countries": [str(c).strip() for c in (row.get("countries") or [])
+                      if str(c).strip()],
+    }
+
+
+async def _rexxar(client: httpx.AsyncClient, kind: str, sid: str,
+                  stills: int = 0) -> dict:
+    ref = f"https://m.douban.com/{kind}/subject/{sid}/"
+    headers = {"User-Agent": _UA_MOBILE, "Referer": ref,
+               "Accept": "application/json, text/plain, */*"}
+    path = "" if not stills else f"/photos?count={stills}"
+    resp = await client.get(_REXXAR.format(kind=kind, sid=sid) + path,
+                            headers=headers, timeout=_TIMEOUT)
+    if resp.status_code != 200:
+        return {}
+    try:
+        data = resp.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def meta(client: httpx.AsyncClient, title, year,
+               is_tv: bool = False) -> dict:
+    """按标题查豆瓣，返回可与 TMDB 合并的元数据。取不到返回 ``{}``。
+
+    命中结果缓存 1 天：详情页是高频入口，每次现查豆瓣既慢又容易被限流。
+    """
+    keyword = _norm(title) + "|" + str(year or "") + "|" + ("tv" if is_tv else "m")
     now = time.monotonic()
     with _LOCK:
         hit = _CACHE.get(keyword)
         if hit and now - hit[0] < (_OK_TTL if hit[1] else _FAIL_TTL):
-            cached = hit[1]
-            if cached:
-                detail["backdrops"] = cached
-                detail["posters"] = cached
-            return detail
-    matched = None
+            return dict(hit[1] or {})
+    data: dict = {}
     try:
         resp = await client.get(_SUGGEST, params={"q": str(title or "")[:60]},
-                                headers=_HEADERS, timeout=_TIMEOUT)
-        if resp.status_code == 200:
-            try:
-                year_num = int(str(year or "")[:4])
-            except (TypeError, ValueError):
-                year_num = None
-            for entry in resp.json():
-                if not isinstance(entry, dict):
-                    continue
-                if _norm(entry.get("title")) != _norm(title):
-                    continue
-                official_year = _year_of(entry)
-                if year_num and official_year and abs(official_year - year_num) > 1:
-                    continue
-                matched = entry
-                break
+                                headers={"User-Agent": _UA_MOBILE,
+                                         "Referer": "https://movie.douban.com/"},
+                                timeout=_TIMEOUT)
+        entries = resp.json() if resp.status_code == 200 else []
+        entry = _match(entries, title, year) if isinstance(entries, list) else None
+        kind, sid = _kind_of(entry, is_tv) if entry else ("", "")
+        if sid:
+            row, photos = await asyncio.gather(
+                _rexxar(client, kind, sid),
+                _rexxar(client, kind, sid, _STILLS))
+            stills = [u for u in (_still(p.get("image")) for p in
+                                  (photos.get("photos") or [])[:4]) if u]
+            if row:
+                data = _to_meta(row, stills)
     except Exception:
-        matched = None
-    poster = _large(matched.get("img")) if matched else ""
+        data = {}
     with _LOCK:
-        _CACHE[keyword] = (now, poster)
-    if poster:
-        detail["backdrops"] = poster
-        detail["posters"] = poster
-    return detail
+        _CACHE[keyword] = (now, data)
+    return dict(data)
+
+
+def merge(base: dict | None, extra: dict | None) -> dict:
+    """把豆瓣数据并进 TMDB 结果：只在 TMDB 缺的字段上补，不覆盖更准的值。"""
+    out = dict(base or {})
+    for key, value in (extra or {}).items():
+        if not value:
+            continue
+        current = out.get(key)
+        if isinstance(current, list):
+            if not current:
+                out[key] = value
+        elif isinstance(current, (int, float)):
+            if not current:
+                out[key] = value
+        elif not str(current or "").strip():
+            out[key] = value
+    # 简介：TMDB 有中文短简介时不换，太短才用豆瓣（豆瓣简介通常更完整）。
+    tm_ov = str((base or {}).get("overview") or "").strip()
+    db_ov = str((extra or {}).get("overview") or "").strip()
+    if db_ov and len(db_ov) > len(tm_ov):
+        out["overview"] = db_ov
+        # 明确比现有更长，才允许 fake.detail_item 无条件覆盖源站简介；
+        # 否则详情页那个「<60 字才替换」的保护会把它挡掉。
+        out["overview_force"] = True
+    return out
 
 
 def cache_size() -> int:

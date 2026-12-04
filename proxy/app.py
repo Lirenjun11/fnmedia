@@ -528,32 +528,34 @@ async def _item_title_detail(brief: dict, guid: str, request: Request):
             meta = await tmdb.enrich(brief)
         except Exception as exc:
             runtime.log(f"tmdb enrich error: {type(exc).__name__}")
+    if config.get().get("douban_enabled"):
+        # 豆瓣补的是 TMDB 缺的那部分：简介、主演、分类、导演、剧照。
+        # 只给 1.5 秒，超时就先出详情页（豆瓣慢不能拖死入口），
+        # 下次进详情会命中缓存。
+        try:
+            extra = await asyncio.wait_for(
+                douban.meta(request.app.state.poster, brief.get("title"),
+                            brief.get("year"), bool(brief.get("is_tv"))),
+                timeout=1.5)
+        except Exception as exc:
+            extra = None
+            if not isinstance(exc, asyncio.TimeoutError):
+                runtime.log(f"douban enrich error: {type(exc).__name__}")
+        if extra:
+            meta = douban.merge(meta, extra)
     detail = fake.detail_item(brief, meta)
     if not brief.get("lines"):
         # 补不出线路（源站不可达 / 该部署只有 JS 源）：明确标成不可播，
         # 免得客户端显示一个点了没反应的播放按钮。
         detail.update({"can_play": 0, "status": "暂无片源",
                        "play_error": "暂无在线片源"})
-    borrowed = False
     if config.get().get("borrow_official", True):
         try:
             detail = borrow.enrich_detail(detail, brief.get("title"),
                                           brief.get("year"))
-            borrowed = bool(detail.pop("_borrowed", False))
+            detail.pop("_borrowed", False)
         except Exception as exc:
             runtime.log(f"borrow error: {type(exc).__name__}")
-    if config.get().get("douban_enabled") and not borrowed:
-        # 豆瓣只有竖版大图；它会把 backdrops 一起覆盖成竖图。已有 TMDB
-        # 横版背景时保留横图，否则详情页顶部会变成被裁切的竖版海报。
-        tmdb_backdrop = detail.get("backdrops") if meta and meta.get("backdrop") else ""
-        try:
-            detail = await douban.enrich_poster(
-                request.app.state.poster, detail,
-                brief.get("title"), brief.get("year"))
-            if tmdb_backdrop:
-                detail["backdrops"] = tmdb_backdrop
-        except Exception as exc:
-            runtime.log(f"douban enrich error: {type(exc).__name__}")
     # 豆瓣补图与官方库借用的海报都是外链，必须转成本站代理，否则客户端
     # 直连图床被防盗链拦掉，详情页顶部背景只剩黑色。
     detail = fake.adopt_images(detail)

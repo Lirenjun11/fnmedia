@@ -236,8 +236,9 @@ def detail_item(b: dict, meta: dict | None = None) -> dict:
     meta = meta if isinstance(meta, dict) else {}
     ov = cms.clean_text(b.get("overview") or "")
     tm_ov = cms.clean_text(meta.get("overview") or "")
-    # 源站简介常常只有一行；TMDB 中文简介更完整时才替换。
-    if tm_ov and len(ov) < 60:
+    # 源站简介常常只有一行；TMDB 中文简介更完整时才替换。豆瓣简介由
+    # douban.merge 标了 overview_force（确认比现有更长）时无条件采用。
+    if tm_ov and (len(ov) < 60 or meta.get("overview_force")):
         ov = tm_ov
     genres = [g.strip() for g in (meta.get("genres") or [])
               if isinstance(g, str) and g.strip()]

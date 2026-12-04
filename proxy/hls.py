@@ -11,6 +11,7 @@ import subprocess
 import time
 import urllib.parse
 from collections import deque
+from pathlib import Path
 
 import httpx
 from fastapi import Request
@@ -1362,6 +1363,87 @@ async def redirect_target(token: str, url: str, client,
     return final if ok else ""
 
 
+_IMG_TTL = 7 * 86400.0        # 海报/剧照落盘保留 7 天
+_IMG_NEG_TTL = 600.0          # 取不到的图 10 分钟内不再试，别反复打图床
+_IMG_MAX_FILES = 3000         # 超过就按最旧删，避免把 state 盘塞满
+_IMG_DIR = config.STATE_DIR / "imgcache"
+_IMG_NEG: dict = {}
+_IMG_WRITES = 0
+_IMG_HEADERS = {"Cache-Control": "public, max-age=604800",
+                "Access-Control-Allow-Origin": "*"}
+
+
+def _img_path(url: str) -> Path:
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    return _IMG_DIR / digest[:2] / (digest + ".img")
+
+
+def _sniff_image(data: bytes, declared: str = "") -> str:
+    head = data[:12]
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"<svg" or head[:5] == b"<?xml":
+        return "image/svg+xml"
+    low = str(declared or "").lower()
+    return low if low.startswith("image/") else "image/jpeg"
+
+
+def _img_cached(url: str) -> bytes | None:
+    path = _img_path(url)
+    try:
+        if time.time() - path.stat().st_mtime > _IMG_TTL:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _img_prune() -> None:
+    """先删过期，仍超量就按 mtime 从旧到新删到上限。"""
+    now = time.time()
+    try:
+        files = [(p.stat().st_mtime, p) for p in _IMG_DIR.rglob("*.img")]
+    except OSError:
+        return
+    alive = []
+    for mtime, path in files:
+        if now - mtime > _IMG_TTL:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        else:
+            alive.append((mtime, path))
+    if len(alive) > _IMG_MAX_FILES:
+        alive.sort()
+        for _, path in alive[:len(alive) - _IMG_MAX_FILES]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _img_store(url: str, data: bytes) -> None:
+    global _IMG_WRITES
+    path = _img_path(url)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except OSError:
+        return
+    _IMG_WRITES += 1
+    if _IMG_WRITES % 200 == 0:
+        _img_prune()
+
+
 def _poster_fallback() -> Response:
     svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="2" height="3">'
            b'<rect width="2" height="3" fill="#1b2130"/></svg>')
@@ -1370,6 +1452,17 @@ def _poster_fallback() -> Response:
 
 
 async def proxy_poster(url: str, client: httpx.AsyncClient) -> Response:
+    """带豆瓣 Referer 取图，落盘缓存 7 天。
+
+    客户端列表一屏几十张海报，每次都回源既慢又容易吃豆瓣的 418 限流；
+    缓存住之后同一个条目反复进出详情页都是本地读取。
+    """
+    cached = _img_cached(url)
+    if cached:
+        return Response(cached, media_type=_sniff_image(cached),
+                        headers=_IMG_HEADERS)
+    if _IMG_NEG.get(url, 0.0) > time.time():
+        return _poster_fallback()
     parsed = urllib.parse.urlparse(url)
     headers = {"User-Agent": _UA}
     host = parsed.netloc.lower()
@@ -1380,21 +1473,12 @@ async def proxy_poster(url: str, client: httpx.AsyncClient) -> Response:
     try:
         resp = await client.get(url, headers=headers, timeout=5.0)
         if resp.status_code != 200 or not resp.content:
+            _IMG_NEG[url] = time.time() + _IMG_NEG_TTL
             return _poster_fallback()
-        head = resp.content[:12]
-        if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
-            ctype = "image/webp"
-        elif head[:8] == b"\x89PNG\r\n\x1a\n":
-            ctype = "image/png"
-        elif head[:3] == b"\xff\xd8\xff":
-            ctype = "image/jpeg"
-        elif head[:6] in (b"GIF87a", b"GIF89a"):
-            ctype = "image/gif"
-        else:
-            declared = (resp.headers.get("content-type") or "").lower()
-            ctype = declared if declared.startswith("image/") else "image/jpeg"
-        return Response(resp.content, media_type=ctype,
-                        headers={"Cache-Control": "public, max-age=86400",
-                                 "Access-Control-Allow-Origin": "*"})
+        ctype = _sniff_image(resp.content, resp.headers.get("content-type"))
+        if ctype != "image/svg+xml":
+            _img_store(url, resp.content)
+        return Response(resp.content, media_type=ctype, headers=_IMG_HEADERS)
     except Exception:
+        _IMG_NEG[url] = time.time() + _IMG_NEG_TTL
         return _poster_fallback()
