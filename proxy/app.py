@@ -213,6 +213,12 @@ def _is_ios(request: Request) -> bool:
 
 
 async def _passthrough(request: Request):
+    """转发官方接口（响应体是小 JSON）。
+
+    注意：**任何可能返回媒体字节的入口都不能用它**——``upstream.forward`` 会
+    把整个响应读进内存，本地片库一部片就是几 GB；这类入口用
+    ``_passthrough_stream``。
+    """
     try:
         return await upstream.forward(request, request.app.state.up)
     except Exception as exc:  
@@ -1546,11 +1552,14 @@ async def media_range_route(file_hash: str, request: Request):
                          "line": request.query_params.get("line"),
                          "index": request.query_params.get("index")}, ref)
     if not ref:
-        return await _passthrough(request)
+        # 必须流式：本地片库的 media/range 是「整部片子一个响应」，
+        # 走 _passthrough（resp.content 全量进内存）会把整部影片读进 RSS，
+        # 播放器在读完前拿不到一个字节（表现为一直转圈、NAS 内存飙升/换页）。
+        return await _passthrough_stream(request)
     guid, index, mg = ref["guid"], ref["index"], ref["media"]
     brief = _brief(store, guid)
     if not brief:
-        return await _passthrough(request)
+        return await _passthrough_stream(request)
     brief = await _online_brief(request, brief) or brief
     line, explicit = _range_selection(request, brief)
     picked = _pick(brief, line, index)

@@ -40,11 +40,16 @@ def _headers(request: Request) -> dict:
     return {k: v for k, v in request.headers.items() if k.lower() not in _HOP}
 
 
-def _out_headers(resp: httpx.Response) -> dict:
+def _out_headers(resp: httpx.Response, keep_length: bool = False) -> dict:
     out = {}
+    encoded = "content-encoding" in resp.headers
     for k, v in resp.headers.items():
         low = k.lower()
         if low in _SAFE:
+            out[k] = v
+        elif keep_length and low == "content-length" and not encoded:
+            # 流式转发时长度必须透传：206 没有它播放器算不出总长、拖不动进度；
+            # 有 content-encoding 时 httpx 会解压，原长度对应压缩体，不能带。
             out[k] = v
     return out
 
@@ -64,7 +69,7 @@ async def stream(request: Request, client: httpx.AsyncClient) -> StreamingRespon
                                headers=_headers(request),
                                content=(await request.body()) or None)
     resp = await client.send(req, stream=True)
-    headers = _out_headers(resp)
+    headers = _out_headers(resp, keep_length=True)
 
     async def body_iter():
         try:

@@ -174,12 +174,12 @@ class MediaRangeTest(unittest.TestCase):
         self.assertTrue(web["play_link"].startswith("/v/media/online/"))
 
     def test_official_hash_passthrough(self):
-        async def fake_forward(req, client_):
+        async def fake_stream(req, client_):
             return JSONResponse({"data": "official"}, status_code=200)
 
         with TestClient(appmod.app) as client:
             client.get("/v/online-admin")
-            with patch.object(upstream, "forward", fake_forward):
+            with patch.object(upstream, "stream", fake_stream):
                 resp = client.get(
                     "/v/api/v1/media/range/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         self.assertEqual(resp.status_code, 200)
@@ -380,6 +380,62 @@ class HongguoFallbackTest(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(len([u for u in seen if u.startswith("http")]), 1)
         appmod._HG_WARM.clear()
+
+
+class LocalMediaStreamTest(unittest.TestCase):
+    """本地片库取流必须流式透传。
+
+    曾经 media/range 的透传分支走 ``_passthrough``（``resp.content`` 全量读
+    进内存）：官方对本地文件是「整部片子一个响应」，一部几 GB 的片就把整个
+    文件塞进 RSS，播放器读完之前收不到一个字节——表现为一直转圈 + NAS 内存
+    飙升换页。
+    """
+
+    def test_local_media_range_streams_instead_of_buffering(self):
+        size = 4 * 1024 * 1024
+        chunk = b"\x01" * (64 * 1024)
+        seen = {}
+
+        def handler(request):
+            seen["range"] = request.headers.get("range")
+            seen["path"] = request.url.path
+
+            async def body():
+                sent = 0
+                while sent < size:
+                    yield chunk
+                    sent += len(chunk)
+
+            return httpx.Response(206, headers={
+                "content-length": str(size),
+                "content-range": f"bytes 0-{size - 1}/{size * 3 // 2}",
+                "content-type": "video/mp4"}, content=body())
+
+        guid = "0123456789abcdef0123456789abcdef"
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            old = appmod.app.state.up
+            probe = httpx.AsyncClient(
+                transport=httpx.MockTransport(handler),
+                base_url="http://localhost")
+            appmod.app.state.up = probe
+            try:
+                with patch.object(
+                        appmod.upstream, "forward",
+                        side_effect=AssertionError("media/range 不能全量缓冲")):
+                    resp = client.get(
+                        f"/v/api/v1/media/range/{guid}",
+                        headers={"Range": f"bytes=0-{size - 1}"})
+            finally:
+                appmod.app.state.up = old
+                asyncio.run(probe.aclose())
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(len(resp.content), size)
+        # 长度必须透传：206 少了它播放器拖不动进度。
+        self.assertEqual(resp.headers["content-length"], str(size))
+        self.assertEqual(resp.headers["content-range"], f"bytes 0-{size - 1}/{size * 3 // 2}")
+        self.assertEqual(seen["range"], f"bytes=0-{size - 1}")
+        self.assertTrue(seen["path"].endswith(guid))
 
 
 if __name__ == "__main__":
