@@ -234,5 +234,97 @@ class PlayLineProviderTest(unittest.TestCase):
                          "https://cdn.invalid/real.m3u8")
 
 
+class DetailBudgetTest(unittest.TestCase):
+    """详情页不能被源站补线路拖住：超时就先出页面，后台补完写回 store。"""
+
+    def _request(self, store):
+        return SimpleNamespace(app=SimpleNamespace(
+            state=SimpleNamespace(store=store, src=None)))
+
+    def _brief(self, **kw):
+        brief = {"guid": "h" * 32, "provider": "py_x", "provider_name": "电影先生",
+                 "vod_id": "9", "title": "慢慢来的剧", "lines": {},
+                 "line_names": [], "line_sources": {}, "episodes": 0,
+                 "is_tv": False, "deferred": []}
+        brief.update(kw)
+        return brief
+
+    def test_slow_fill_does_not_hold_detail(self):
+        store = cms.TitleStore()
+        brief = self._brief()
+        store.put_brief(brief)
+
+        async def slow_fill(request, b):
+            await asyncio.sleep(1.0)
+            filled = dict(b)
+            filled["lines"] = {"线路A": [{"title": "第1集",
+                                          "url": "http://a.invalid/1.m3u8",
+                                          "direct": True, "headers": {}}]}
+            filled["line_names"] = ["线路A"]
+            filled["line_sources"] = {"线路A": "py_x"}
+            filled["episodes"] = 1
+            store.put_brief(filled)          # 写完回 store，下次秒开
+            return filled
+
+        async def scenario():
+            with patch.object(appmod, "_fill_primary", new=slow_fill):
+                started = asyncio.get_running_loop().time()
+                got = await appmod._online_brief(
+                    self._request(store), dict(brief), budget=0.2)
+                spent = asyncio.get_running_loop().time() - started
+                await asyncio.sleep(1.1)     # 后台任务跑完
+            return got, spent
+
+        got, spent = asyncio.run(scenario())
+        self.assertLess(spent, 0.9, "详情页必须立即返回，不能等满补线路")
+        self.assertFalse(got.get("lines"))
+        self.assertTrue(store.get("h" * 32)["lines"], "后台补完要写回 store")
+
+    def test_lines_present_never_waits_for_deferred(self):
+        store = cms.TitleStore()
+        brief = self._brief(
+            lines={"线路A": [{"title": "第1集", "url": "http://a.invalid/1.m3u8",
+                              "direct": True, "headers": {}}]},
+            line_names=["线路A"], line_sources={"线路A": "py_x"}, episodes=1,
+            deferred=[{"provider": "py_y", "vod_id": "88",
+                       "provider_name": "另一个源"}])
+
+        async def slow_lines(request, provider, vod_id):
+            await asyncio.sleep(0.5)
+            return {"m3u8": [{"title": "第1集", "url": "https://p.invalid/1.m3u8",
+                              "direct": True, "headers": {}}]}
+
+        async def scenario():
+            with patch.object(appmod, "_source_lines", new=slow_lines), \
+                    patch.object(appmod.acl, "provider_allowed", return_value=True):
+                started = asyncio.get_running_loop().time()
+                got = await appmod._online_brief(
+                    self._request(store), dict(brief), budget=0.2)
+                spent = asyncio.get_running_loop().time() - started
+                await asyncio.sleep(0.7)
+            return got, spent
+
+        got, spent = asyncio.run(scenario())
+        self.assertLess(spent, 0.3, "已有线路时 deferred 必须走后台")
+        self.assertEqual(got["line_names"], ["线路A"])
+        self.assertIn("另一个源：m3u8", store.get("h" * 32)["line_names"])
+
+    def test_await_budget_keeps_coro_running(self):
+        done = {"v": False}
+
+        async def work():
+            await asyncio.sleep(0.2)
+            done["v"] = True
+            return "ok"
+
+        async def scenario():
+            got = await appmod._await_budget(work(), 0.01, "test")
+            self.assertIsNone(got)
+            await asyncio.sleep(0.3)
+            return done["v"]
+
+        self.assertTrue(asyncio.run(scenario()), "超时只能放弃等待，不能取消任务")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,7 @@ def make_client(suggest=None, row=None, photos=None, suggest_status=200):
 class DoubanMetaTest(unittest.TestCase):
     def setUp(self):
         douban._CACHE.clear()
+        douban._INFLIGHT.clear()
 
     def test_meta_fills_every_field(self):
         data = asyncio.run(douban.meta(make_client(), "不能说的秘密", "2026"))
@@ -181,6 +182,63 @@ class PosterCacheTest(unittest.TestCase):
         self.assertEqual(first.media_type, "image/svg+xml")
         self.assertEqual(second.media_type, "image/svg+xml")
         self.assertEqual(calls["n"], 1)
+
+
+class DoubanInflightTest(unittest.TestCase):
+    """同一关键词并发查豆瓣只发一次请求：连点卡片不叠请求，也不互相拖慢。"""
+
+    def setUp(self):
+        douban._CACHE.clear()
+        douban._INFLIGHT.clear()
+
+    def test_concurrent_meta_shares_one_fetch(self):
+        calls = {"suggest": 0, "detail": 0}
+
+        def handler(request):
+            path = request.url.path
+            if path.startswith("/j/subject_suggest"):
+                calls["suggest"] += 1
+                return httpx.Response(200, json=SUGGEST)
+            if path.endswith("/photos"):
+                return httpx.Response(200, json=PHOTOS)
+            calls["detail"] += 1
+            return httpx.Response(200, json=ROW)
+
+        async def scenario(client):
+            first, second = await asyncio.gather(
+                douban.meta(client, "不能说的秘密", "2026"),
+                douban.meta(client, "不能说的秘密", "2026"))
+            return first, second
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        first, second = asyncio.run(scenario(client))
+        self.assertEqual(calls["suggest"], 1)
+        self.assertEqual(calls["detail"], 1)
+        self.assertEqual(first["overview"], second["overview"])
+
+    def test_fetch_survives_caller_cancel(self):
+        """详情页 1.2 秒放弃后，取数任务不能被取消：它要跑完落缓存。"""
+        started = {"n": 0}
+
+        async def scenario():
+            def handler(request):
+                if request.url.path.startswith("/j/subject_suggest"):
+                    started["n"] += 1
+                    return httpx.Response(200, json=SUGGEST)
+                return httpx.Response(200, json=ROW)
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            task = asyncio.ensure_future(douban.meta(client, "不能说的秘密", "2026"))
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 0.001)
+            except asyncio.TimeoutError:
+                pass
+            await asyncio.sleep(0.05)      # 让后台任务跑完
+            return douban._CACHE
+
+        cache = asyncio.run(scenario())
+        self.assertEqual(started["n"], 1)
+        self.assertTrue(any(v[1] for v in cache.values()),
+                        "后台完成后必须落缓存，否则下次还得重新等")
 
 
 if __name__ == "__main__":

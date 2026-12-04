@@ -746,7 +746,9 @@ async def item_list(store: cms.TitleStore, client, body: dict,
                 or cat not in {c for c, _, _ in chart_categories()}):
             return _listing(charts.chart_cat_title(cat),
                             charts.chart_cat_mdb(cat), 0, [])
-        return await _chart_listing(body, cat)
+        data = await _chart_listing(body, cat)
+        _prewarm_binds(store, client, data.get("list") or [])
+        return data
     if guid in CATALOG_CAT_OF:
         cat = CATALOG_CAT_OF[guid]
         route = catalog.catalog.route(cat)
@@ -784,6 +786,40 @@ async def _chart_listing(body: dict, cat: str) -> dict:
     rows = _sort_rows(_filter_rows(rows, body), body, "create_time")
     page_size, start, end = _page_args(body, len(rows))
     return _listing(title, mdb, len(rows), rows[start:end])
+
+
+def _prewarm_binds(store: cms.TitleStore, client, rows: list[dict],
+                   limit: int = 6) -> None:
+    """榜单列表一出来就在后台把前几张卡绑定好。
+
+    榜单条目本身没有片源：点进详情要「按片名跨源搜索 → 补分集」，现场做
+    就是 5~10 秒的转圈。用户翻列表的这几秒足够后台把绑定做掉，点开即出。
+    """
+    if client is None or not rows:
+        return
+    guids = [str(r.get("guid") or "") for r in rows[:limit]]
+    guids = [g for g in guids if g and charts.chart_cache.is_chart_guid(g)]
+    if not guids:
+        return
+    sem = asyncio.Semaphore(2)
+
+    async def one(guid: str) -> None:
+        try:
+            async with sem:
+                brief = await ensure_bound(store, client, guid)
+                if brief and not brief.get("lines"):
+                    # 绑定到的源只要标题（drpy / Python 源）：顺手把分集也补上。
+                    await cms.fill_lines(client, store, brief)
+        except Exception:  # noqa: BLE001 - 预热失败下次点开再补
+            pass
+
+    async def run() -> None:
+        await asyncio.gather(*[one(g) for g in guids])
+
+    try:
+        asyncio.get_running_loop().create_task(run())
+    except RuntimeError:
+        pass
 
 
 async def _catalog_listing(store: cms.TitleStore, client, body: dict,
@@ -831,7 +867,9 @@ async def detail(store: cms.TitleStore, client, guid: str) -> dict | None:
         return None
     # 绑定是全局共享的（A 可能先用较宽的授权绑定），展示前必须按当前账号裁剪，
     # 否则详情页会把别的账号才有的线路/源名暴露出来。
+    started = time.monotonic()
     brief = acl.filter_brief(await ensure_bound(store, client, guid))
+    bound_at = time.monotonic()
     if brief and not brief.get("lines"):
         # 绑定可能已被卸成 stub（store 只给最近 RICH_MAX 条留完整分集，
         # 重启后从浏览缓存恢复的也只有元数据）：详情前按来源补一次分集，
@@ -840,6 +878,14 @@ async def detail(store: cms.TitleStore, client, guid: str) -> dict | None:
             brief = await cms.fill_lines(client, store, brief) or brief
         except Exception:  # noqa: BLE001 - 补失败仍走「暂无片源」分支
             pass
+    spent = time.monotonic() - started
+    if spent > 0.8:
+        # 榜单卡点开慢是「现搜源 + 现补分集」，这行能直接看出是哪一段。
+        runtime.log(f"vlib detail 慢 {(meta.get('title') or '')[:16]!r} "
+                    f"total={spent * 1000:.0f}ms "
+                    f"bind={(bound_at - started) * 1000:.0f} "
+                    f"fill={(time.monotonic() - bound_at) * 1000:.0f} "
+                    f"bound={1 if brief else 0}")
     if not brief:
         poster = fake.poster_path(meta.get("cover") or "")
         row = _blank_card(guid, meta.get("title") or "")

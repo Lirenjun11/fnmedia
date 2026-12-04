@@ -1471,7 +1471,12 @@ async def proxy_poster(url: str, client: httpx.AsyncClient) -> Response:
     else:
         headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
     try:
+        started = time.monotonic()
         resp = await client.get(url, headers=headers, timeout=5.0)
+        spent = time.monotonic() - started
+        if spent > 1.5:
+            # 取图慢会直接表现成详情页/列表海报转圈，记一行便于定位是哪台图床。
+            runtime.log(f"img slow {spent:.1f}s {len(resp.content) // 1024}KB {host}")
         if resp.status_code != 200 or not resp.content:
             _IMG_NEG[url] = time.time() + _IMG_NEG_TTL
             return _poster_fallback()

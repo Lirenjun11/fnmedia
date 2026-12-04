@@ -214,7 +214,7 @@ class StubDetailTest(_ConfigMixin, unittest.TestCase):
             self.assertIn("瘦身剧", resp.text)
 
 
-async def _async_none(request, brief):
+async def _async_none(request, brief, **_kw):
     return None
 
 

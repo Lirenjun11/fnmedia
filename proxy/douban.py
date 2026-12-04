@@ -17,6 +17,8 @@ import unicodedata
 
 import httpx
 
+import runtime
+
 _SUGGEST = "https://movie.douban.com/j/subject_suggest"
 _REXXAR = "https://m.douban.com/rexxar/api/v2/{kind}/{sid}"
 _UA_MOBILE = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
@@ -26,6 +28,7 @@ _PUNCT_RE = re.compile(r"[\s·・：:，,。.．\-—_（）()\[\]【】'\"！!?
 _SUBJECT_RE = re.compile(r"/(movie|tv)/subject/(\d+)")
 _LOCK = threading.Lock()
 _CACHE: dict = {}
+_INFLIGHT: dict = {}        # keyword -> 正在跑的取数任务（并发去重）
 _OK_TTL = 86400.0          # 命中的元数据留 1 天（豆瓣条目很少变）
 _FAIL_TTL = 600.0          # 未命中只负缓存 10 分钟，避免把偶发失败锁死
 _TIMEOUT = 2.5
@@ -151,6 +154,8 @@ async def meta(client: httpx.AsyncClient, title, year,
     """按标题查豆瓣，返回可与 TMDB 合并的元数据。取不到返回 ``{}``。
 
     命中结果缓存 1 天：详情页是高频入口，每次现查豆瓣既慢又容易被限流。
+    同一关键词的并发查询合并成一个任务（连点卡片不会叠出多份请求）；
+    调用方超时退出**不会**取消它，后台跑完照样落缓存。
     """
     keyword = _norm(title) + "|" + str(year or "") + "|" + ("tv" if is_tv else "m")
     now = time.monotonic()
@@ -158,7 +163,23 @@ async def meta(client: httpx.AsyncClient, title, year,
         hit = _CACHE.get(keyword)
         if hit and now - hit[0] < (_OK_TTL if hit[1] else _FAIL_TTL):
             return dict(hit[1] or {})
+    task = _INFLIGHT.get(keyword)
+    if task is None or task.done():
+        task = asyncio.ensure_future(_fetch(client, title, year, is_tv, keyword))
+        _INFLIGHT[keyword] = task
+        task.add_done_callback(lambda t, k=keyword: _INFLIGHT.pop(k, None))
+    try:
+        return dict(await asyncio.shield(task))
+    except Exception:  # noqa: BLE001 - 任何失败都静默降级
+        return {}
+
+
+async def _fetch(client: httpx.AsyncClient, title, year, is_tv: bool,
+                 keyword: str) -> dict:
+    """真正回源的两跳（suggest → rexxar），完成后写缓存。"""
+    started = time.monotonic()
     data: dict = {}
+    sid = ""
     try:
         resp = await client.get(_SUGGEST, params={"q": str(title or "")[:60]},
                                 headers={"User-Agent": _UA_MOBILE,
@@ -178,8 +199,10 @@ async def meta(client: httpx.AsyncClient, title, year,
     except Exception:
         data = {}
     with _LOCK:
-        _CACHE[keyword] = (now, data)
-    return dict(data)
+        _CACHE[keyword] = (time.monotonic(), data)
+    runtime.log(f"douban {str(title)[:16]!r} {(time.monotonic() - started) * 1000:.0f}ms "
+                f"sid={sid or '-'} fields={len(data)}")
+    return data
 
 
 def merge(base: dict | None, extra: dict | None) -> dict:

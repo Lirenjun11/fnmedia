@@ -667,7 +667,7 @@ class AppContractTest(unittest.TestCase):
                                          for i in range(30)]})
         calls = []
 
-        async def fake_online(_request, brief):
+        async def fake_online(_request, brief, **_kw):
             calls.append(brief.get("guid"))
             store.put_brief(filled)
             return filled

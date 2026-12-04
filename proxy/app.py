@@ -519,8 +519,12 @@ async def item_detail(guid: str, request: Request):
 
 
 async def _item_title_detail(brief: dict, guid: str, request: Request):
+    t0 = time.monotonic()
     # 红果类条目：详情接口才有分集，标题详情页是补线路的最佳时机。
-    brief = await _online_brief(request, brief) or brief
+    # 最多等 2.5 秒——源站单次 3~14 秒，硬等就是「点开半天不出来」；
+    # 超时先把页面发出去，后台补完写回 store，下次打开/点播放直接命中。
+    brief = await _online_brief(request, brief, budget=3.0) or brief
+    t_fill = time.monotonic()
     # TMDB 命中缓存立即用；未命中最多等 1 秒，超时先返回源站数据，后台继续补。
     meta = None
     if tmdb.enabled():
@@ -530,25 +534,24 @@ async def _item_title_detail(brief: dict, guid: str, request: Request):
             runtime.log(f"tmdb enrich error: {type(exc).__name__}")
     if config.get().get("douban_enabled"):
         # 豆瓣补的是 TMDB 缺的那部分：简介、主演、分类、导演、剧照。
-        # 只给 1.5 秒，超时就先出详情页（豆瓣慢不能拖死入口），
-        # 下次进详情会命中缓存。
-        try:
-            extra = await asyncio.wait_for(
-                douban.meta(request.app.state.poster, brief.get("title"),
-                            brief.get("year"), bool(brief.get("is_tv"))),
-                timeout=1.5)
-        except Exception as exc:
-            extra = None
-            if not isinstance(exc, asyncio.TimeoutError):
-                runtime.log(f"douban enrich error: {type(exc).__name__}")
+        # 只给 1.2 秒，但**不取消**：后台两跳跑完照常落 1 天缓存，
+        # 下次进详情秒开且字段更全（以前超时即取消，等于每次都白等）。
+        extra = await _await_budget(
+            douban.meta(request.app.state.poster, brief.get("title"),
+                        brief.get("year"), bool(brief.get("is_tv"))),
+            1.2, "douban meta")
         if extra:
             meta = douban.merge(meta, extra)
+    t_meta = time.monotonic()
     detail = fake.detail_item(brief, meta)
     if not brief.get("lines"):
         # 补不出线路（源站不可达 / 该部署只有 JS 源）：明确标成不可播，
-        # 免得客户端显示一个点了没反应的播放按钮。
-        detail.update({"can_play": 0, "status": "暂无片源",
-                       "play_error": "暂无在线片源"})
+        # 免得客户端显示一个点了没反应的播放按钮。有 provider 说明只是这次
+        # 没等够（后台还在补），提示「稍后重进」而不是「暂无片源」。
+        detail.update({
+            "can_play": 0, "status": "暂无片源",
+            "play_error": ("片源加载中，请稍后重新打开"
+                           if brief.get("provider") else "暂无在线片源")})
     if config.get().get("borrow_official", True):
         try:
             detail = borrow.enrich_detail(detail, brief.get("title"),
@@ -556,12 +559,21 @@ async def _item_title_detail(brief: dict, guid: str, request: Request):
             detail.pop("_borrowed", False)
         except Exception as exc:
             runtime.log(f"borrow error: {type(exc).__name__}")
+    t_borrow = time.monotonic()
     # 豆瓣补图与官方库借用的海报都是外链，必须转成本站代理，否则客户端
     # 直连图床被防盗链拦掉，详情页顶部背景只剩黑色。
     detail = fake.adopt_images(detail)
     detail = playstate.apply(detail, guid)
-    runtime.log(f"detail poster: {str(detail.get('posters'))[:100]!r} "
-                f"backdrops={str(detail.get('backdrops'))[:100]!r}")
+    total = time.monotonic() - t0
+    if total > 0.8:
+        # 只在慢的时候记一行：进详情到底慢在补线路、豆瓣还是借库，一眼定位。
+        runtime.log(f"detail 慢 {str(detail.get('title'))[:16]} "
+                    f"total={total * 1000:.0f}ms "
+                    f"lines={(t_fill - t0) * 1000:.0f} "
+                    f"meta={(t_meta - t_fill) * 1000:.0f} "
+                    f"borrow={(t_borrow - t_meta) * 1000:.0f} "
+                    f"has_lines={1 if brief.get('lines') else 0} "
+                    f"poster={str(detail.get('posters'))[:60]!r}")
     return JSONResponse(fake.ok(fake.normalize_detail(detail, _ua(request))))
 
 
@@ -814,8 +826,47 @@ def _brief(store: cms.TitleStore, guid: str, enforce: bool = True) -> dict | Non
     return acl.filter_brief(raw, enforce=enforce)
 
 
+# 补数据类的协程（补线路 / 补豆瓣）不阻塞响应，但必须留住引用，
+# 否则任务会在垃圾回收时被静默取消，缓存永远落不下来。
+_BG_TASKS: set = set()
+# 正在预热的 guid：同一张卡连着被搜到两次时不要重复回源。
+_PREWARMING: set = set()
+
+
+def _spawn(coro) -> asyncio.Task:
+    """把「不影响本次响应」的协程丢到后台跑完（结果写回 store / 缓存）。"""
+    task = asyncio.ensure_future(coro)
+    _BG_TASKS.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _BG_TASKS.discard(t)
+        if not t.cancelled():
+            t.exception()      # 取走异常，免掉 "never retrieved" 告警
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def _await_budget(coro, budget: float, label: str):
+    """最多等 ``budget`` 秒，超时不取消（转后台继续），返回 None。
+
+    详情页是高频入口：源站补线路单次 3~14 秒、豆瓣两跳 2~4 秒，现场等就是
+    「点开半天不出来」。超时先拿现有数据出页面，后台补完写回 store/缓存，
+    下次打开直接命中。
+    """
+    task = _spawn(coro)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), budget)
+    except asyncio.TimeoutError:
+        runtime.log(f"{label} 超 {budget:.1f}s，转后台继续")
+        return None
+    except Exception as exc:  # noqa: BLE001 - 补失败保留原数据
+        runtime.log(f"{label} error: {type(exc).__name__}")
+        return None
+
+
 def _prewarm_search(request: Request, briefs: list[dict],
-                    limit: int = 3) -> None:
+                    limit: int = 6) -> None:
     """搜索结果一出来就在后台补前几条的线路。
 
     搜索结果本身只有标题，点播放时才去源站查详情；源站单页 3~14 秒，现场
@@ -824,17 +875,29 @@ def _prewarm_search(request: Request, briefs: list[dict],
     """
     targets = [b for b in briefs
                if isinstance(b, dict) and b.get("provider")
-               and not b.get("lines")][:limit]
+               and not b.get("lines")]
+    # 同一张卡已经在预热（用户连着改关键词、同一个来源又搜一次）：不重复回源。
+    targets = [b for b in targets
+               if str(b.get("guid") or "") not in _PREWARMING][:limit]
     if not targets:
         return
+    for brief in targets:
+        _PREWARMING.add(str(brief.get("guid") or ""))
+    sem = asyncio.Semaphore(3)
+
+    async def one(brief: dict) -> None:
+        try:
+            async with sem:
+                # 给个宽上限：预热在后台跑，只要最终能落库，用户下次点开就秒开。
+                await _online_brief(request, brief, budget=10.0)
+        except Exception as exc:  # noqa: BLE001 - 预热失败不影响搜索
+            runtime.log(f"search prewarm failed: {type(exc).__name__}")
+        finally:
+            _PREWARMING.discard(str(brief.get("guid") or ""))
 
     async def run() -> None:
-        for brief in targets:
-            try:
-                await _online_brief(request, brief)
-            except Exception as exc:  # noqa: BLE001 - 预热失败不影响搜索
-                runtime.log(f"search prewarm failed: {type(exc).__name__}")
-            await asyncio.sleep(0.2)
+        # 并发 3：串行预热 6 条要几十秒，用户翻两下就已经点到没预热的卡了。
+        await asyncio.gather(*[one(b) for b in targets])
 
     try:
         asyncio.get_running_loop().create_task(run())
@@ -842,7 +905,8 @@ def _prewarm_search(request: Request, briefs: list[dict],
         pass
 
 
-async def _online_brief(request: Request, brief: dict | None) -> dict | None:
+async def _online_brief(request: Request, brief: dict | None,
+                        budget: float | None = None) -> dict | None:
     """在线源条目补播放地址（红果 / drpy JS 源 / Python 源）。
 
     搜索结果与分类列表本身不带分集地址（要再查一次详情），所以在详情页、
@@ -850,9 +914,31 @@ async def _online_brief(request: Request, brief: dict | None) -> dict | None:
 
     同名合并卡还挂着别的来源（``deferred``），主来源补完后再顺带补它们，
     换线菜单才会出现「源名称：线路名」。
+
+    ``budget`` 只给详情页用：最多等这么久，超时把任务留在后台继续（补完
+    照样写回 store），先用现有数据出页面。起播链路不传它——用户已经点了
+    播放，必须等到真实地址。
     """
     if not brief:
         return brief
+    if brief.get("lines"):
+        # 线路已有 = 能播。deferred 只影响换线菜单，放后台补，不占详情页时间。
+        if brief.get("deferred"):
+            _spawn(_expand_deferred(request, brief))
+        return brief
+    if budget is not None:
+        filled = await _await_budget(
+            _fill_primary(request, brief), budget,
+            f"fill lines {str(brief.get('guid'))[-8:]}")
+        if filled and filled.get("lines"):
+            if filled.get("deferred"):
+                _spawn(_expand_deferred(request, filled))
+            return filled
+        # 主来源没补到（超时 / 源站限流）：给同名合并的其它来源一次机会，
+        # 有些卡片主源挂了、别的源能播。
+        return await _await_budget(
+            _expand_deferred(request, brief), budget,
+            f"defer lines {str(brief.get('guid'))[-8:]}") or filled or brief
     try:
         filled = await _fill_primary(request, brief)
     except Exception as exc:  # noqa: BLE001 - 补失败保留原条目
