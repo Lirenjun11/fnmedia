@@ -299,9 +299,8 @@ def _merge_history(pairs: list, local: list,
     known = times or {}
     local_pairs = []
     for row in local:
-        stamp = (_row_time(row)
-                 or known.get(str(row.get("guid") or ""))
-                 or None)
+        key = str(row.get("guid") or row.get("item_guid") or "")
+        stamp = _row_time(row) or known.get(key) or None
         local_pairs.append((stamp, row))
     merged = list(pairs) + local_pairs
     if local and all(stamp for stamp, _ in merged):
