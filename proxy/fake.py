@@ -250,6 +250,8 @@ def detail_item(b: dict, meta: dict | None = None) -> dict:
               if isinstance(g, str) and g.strip()]
     cast = [c.get("name") for c in (meta.get("cast") or [])
             if isinstance(c, dict) and c.get("name")][:8]
+    _remember_cast(b.get("guid"), meta)
+    remember_meta(b.get("guid"), meta)
     extra = []
     category = " / ".join(genres[:6]) or b.get("type_name")
     if category:
@@ -321,15 +323,45 @@ def _base_item(**kw):
     return row
 
 
-def season_list(b: dict) -> list[dict]:
+def season_list(b: dict, meta: dict | None = None, resume: int = 0) -> list[dict]:
     if not b.get("is_tv"):
         return []
+    meta = meta if isinstance(meta, dict) else {}
+    poster = poster_path(meta.get("poster") or b.get("poster", ""))
+    backdrop = poster_path(meta.get("backdrop") or "") or poster
+    names = b.get("line_names") or []
+    eps = b["lines"].get(names[0], []) if names else []
+    # 季卡上的播放按钮：有播放记录就指向看过的那一集，没有就播第一集；
+    # can_play 必须给明确的 1/0，缺字段会被当成不可播而把按钮置灰。
+    idx = max(0, min(int(resume or 0), len(eps) - 1)) if eps else 0
+    play = episode_guid(b["guid"], idx) if eps else ""
     return [_base_item(
         guid=season_guid(b["guid"]), type="Season", title="第 1 季",
         parent_guid=b["guid"], parent_title=b["title"], tv_title=b["title"],
-        season_number=1, number_of_seasons=1, can_play=None,
-        poster=poster_path(b.get("poster", "")),
+        season_number=1, number_of_seasons=1,
+        can_play=1 if eps else 0, play_item_guid=play,
+        single_child_guid=play if len(eps) == 1 else "",
+        local_number_of_seasons=1,
+        poster=poster, posters=poster, backdrops=backdrop,
+        overview=str(meta.get("overview") or b.get("overview") or "")[:1000],
+        vote_average=str(meta.get("vote_average") or b.get("score") or "0"),
+        release_date=str(meta.get("release_date") or b.get("year") or ""),
+        runtime=int(meta.get("runtime") or 0),
     )]
+
+
+_EP_PREFIX = re.compile(
+    r"^\s*(?:第\s*[\d一二三四五六七八九十百零]+\s*[集话話期]|ep?\s*\d+|s\d+e\d+)\s*[-·:：.、]?\s*",
+    re.I)
+
+
+def _ep_extra(title, index: int) -> str:
+    """分集标题里除「第 N 集」以外还有内容的，当分集简介用。"""
+    raw = str(title or "").strip()
+    extra = _EP_PREFIX.sub("", raw).strip(" -·:：.、")
+    if extra == str(index + 1) or extra.strip("0") == "":
+        return ""
+    return extra
 
 
 def _episode_row(b: dict, eps: list, index: int) -> dict:
@@ -337,12 +369,22 @@ def _episode_row(b: dict, eps: list, index: int) -> dict:
     eg = episode_guid(b["guid"], index)
     poster = poster_path(b.get("poster", ""))
     year = b.get("year") or ""
+    total = len(eps)
+    extra = _ep_extra(ep.get("title"), index)
+    whole = str(b.get("overview") or "")[:600]
+    if extra:
+        overview = (extra + "\n\n" + whole)[:1000] if whole else extra
+    elif index == 0 and whole:
+        # 第一集给整部剧的简介；其余集不重复同一段（客户端会显示成一模一样）。
+        overview = whole
+    else:
+        overview = f"第 {index + 1} 集 · 共 {total} 集"
     return _base_item(
-        guid=eg, type="Episode", title=ep.get("title") or f"第{index + 1}集",
+        guid=eg, type="Episode", title=extra or f"第{index + 1}集",
         parent_guid=season_guid(b["guid"]), parent_title="第 1 季",
         tv_title=b["title"], season_number=1, episode_number=index + 1,
         number_of_seasons=1, can_play=1, play_item_guid=eg, play_error="",
-        overview=str(b.get("overview") or "")[:1000],
+        overview=overview,
         release_date=year, air_date=year,
         vote_average=str(b.get("score") or "0"),
         poster=poster, posters=poster, backdrops=poster,
@@ -357,8 +399,8 @@ def episode_item(b: dict, index: int) -> dict:
     return _episode_row(b, eps, index)
 
 
-def season_item(b: dict) -> dict:
-    rows = season_list(b)
+def season_item(b: dict, meta: dict | None = None, resume: int = 0) -> dict:
+    rows = season_list(b, meta, resume)
     if not rows:
         return {}
     row = rows[0]
@@ -559,24 +601,100 @@ def _split_person_names(value) -> list:
             if n.strip()][:30]
 
 
-def _person_row(guid: str, name: str, job: str, role: str, order: int) -> dict:
+_CAST_AVATAR: dict = {}
+# 详情页算出来的海报/评分/简介：选集页（season/list、季详情）直接复用，
+# 免得为了几张图再等一次豆瓣/源站。
+_ITEM_META: dict = {}
+_META_KEYS = ("poster", "backdrop", "overview", "vote_average", "runtime",
+              "release_date", "cast", "avatars")
+
+
+def remember_meta(guid, meta) -> None:
+    if not guid or not isinstance(meta, dict):
+        return
+    keep = {k: meta.get(k) for k in _META_KEYS if meta.get(k)}
+    if not keep:
+        return
+    if len(_ITEM_META) > 800:
+        _ITEM_META.clear()
+    _ITEM_META[str(guid)] = keep
+
+
+def item_meta(guid) -> dict:
+    """取详情页记下的元数据（没算过返回空 dict）。"""
+    return dict(_ITEM_META.get(str(guid or "")) or {})
+
+
+def _remember_cast(guid, meta) -> None:
+    """记下演员名单与头像（顺序按豆瓣），person/list 直接用这份。
+
+    客户端把 ``profile_path`` 当站内相对地址取图（官方库存的是
+    ``/ee/09/xxx.webp`` 这类路径），所以头像必须换成 ``/online/`` 代理地址，
+    否则豆瓣图床的防盗链会把它挡成空白头像。
+    """
+    if not guid or not isinstance(meta, dict):
+        return
+    profiles = {str(n): poster_path(u) for n, u in
+                (meta.get("avatars") or {}).items() if n and u}
+    actors = []
+    for person in (meta.get("cast") or []):
+        if not isinstance(person, dict):
+            continue
+        name = str(person.get("name") or "").strip()
+        if not name:
+            continue
+        profile = profiles.get(name) or poster_path(person.get("avatar") or "")
+        if profile:
+            profiles.setdefault(name, profile)
+        actors.append((name, profile))
+    if not actors and not profiles:
+        return
+    if len(_CAST_AVATAR) > 800:
+        _CAST_AVATAR.clear()
+    _CAST_AVATAR[str(guid)] = {"actors": actors, "profiles": profiles}
+
+
+def _person_row(guid: str, name: str, job: str, role: str, order: int,
+                profile: str = "") -> dict:
     return {
         "item_guid": guid, "person_guid": "", "role": role, "job": job,
         "order": order, "department": "", "trim_id": "", "imdb_id": "",
         "tmdb_id": 0, "lan": "zh-CN", "name": name, "original_name": name,
         "also_know_as": "", "biography": "", "known_for_department": "",
-        "profile_path": "", "gender": 0,
+        "profile_path": profile, "gender": 0,
     }
 
 
-def person_list(b: dict) -> dict:
+def person_list(b: dict, meta: dict | None = None) -> dict:
+    """演职员列表：导演在前、演员在后，``profile_path`` 填 /online/ 头像。
+
+    演员顺序优先用豆瓣的（详情页算过就命中内存，路由也可以现传 meta）；
+    都拿不到才退回 brief 里的演员名字串，这时没有头像。
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    cached = _CAST_AVATAR.get(str(b.get("guid") or "")) or {}
+    profiles = dict(cached.get("profiles") or {})
+    for name, url in (meta.get("avatars") or {}).items():
+        if name and url:
+            profiles.setdefault(str(name), poster_path(url))
+    actors = []
+    for person in (meta.get("cast") or []):
+        if isinstance(person, dict) and person.get("name"):
+            name = str(person["name"]).strip()
+            actors.append((name, profiles.get(name, "")))
+    if not actors:
+        actors = list(cached.get("actors") or [])
+    if not actors:
+        actors = [(n, "") for n in _split_person_names(b.get("actor") or "")]
     out = []
     order = 1
     for name in _split_person_names(b.get("director") or ""):
-        out.append(_person_row(b.get("guid", ""), name, "Director", "", order))
+        out.append(_person_row(b.get("guid", ""), name, "Director", "", order,
+                               profiles.get(name, "")))
         order += 1
-    for name in _split_person_names(b.get("actor") or ""):
-        out.append(_person_row(b.get("guid", ""), name, "Actor", "", order))
+    for name, profile in actors[:24]:
+        out.append(_person_row(b.get("guid", ""), name, "Actor", "", order,
+                               profile))
         order += 1
     return {"total": len(out), "list": out[:30]}
 

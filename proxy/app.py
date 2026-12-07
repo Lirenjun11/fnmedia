@@ -499,7 +499,10 @@ async def item_detail(guid: str, request: Request):
             brief = _brief(store, tv_guid)
         if not brief:
             return await _passthrough(request)
-        row = playstate.apply(fake.season_item(brief), guid)
+        meta = await _series_meta(request, brief)
+        row = playstate.apply(
+            fake.season_item(brief, meta,
+                             _resume_index(store, brief["guid"])), guid)
         return JSONResponse(fake.ok(fake.normalize_detail(row, _ua(request))))
     if not _brief(store, guid):
         resolved = store.resolve_media(guid)
@@ -587,7 +590,9 @@ async def season_route(guid: str, request: Request):
         brief = _brief(store, tv_guid) if tv_guid else None
     if not brief:
         return await _passthrough(request)
-    rows = fake.season_list(brief)
+    meta = await _series_meta(request, brief)
+    rows = fake.season_list(brief, meta,
+                            _resume_index(store, brief["guid"]))
     ua = _ua(request)
     if not fake.is_browser_client(ua):
         # 手机播放器用季卡上的集数显示“共 N”；飞牛 Web 会把带集数的合成季
@@ -656,7 +661,10 @@ async def item_list_route(request: Request):
         return await _passthrough(request)
     brief = _brief(store, parent)
     if brief and brief.get("is_tv"):
-        rows = fake.normalize_cards(fake.season_list(brief), _ua(request))
+        meta = await _series_meta(request, brief)
+        rows = fake.normalize_cards(
+            fake.season_list(brief, meta, _resume_index(store, brief["guid"])),
+            _ua(request))
         return JSONResponse(fake.ok(_listing(rows)))
     tv_guid = store.resolve_season(parent)
     brief = _brief(store, tv_guid) if tv_guid else None
@@ -863,6 +871,26 @@ async def _await_budget(coro, budget: float, label: str):
     except Exception as exc:  # noqa: BLE001 - 补失败保留原数据
         runtime.log(f"{label} error: {type(exc).__name__}")
         return None
+
+
+async def _series_meta(request: Request, brief: dict) -> dict:
+    """季页/选集页要的海报、评分、简介。
+
+    详情页已经算过就直接复用（0 延迟）；没算过就短等豆瓣 —— 选集页是
+    从详情页点进来的，豆瓣缓存基本都命中。
+    """
+    guid = str(brief.get("guid") or "")
+    meta = fake.item_meta(guid)
+    if meta:
+        return meta
+    if not config.get().get("douban_enabled"):
+        return {}
+    meta = await _await_budget(
+        douban.meta(request.app.state.poster, brief.get("title"),
+                    brief.get("year"), bool(brief.get("is_tv"))),
+        0.8, "season meta") or {}
+    fake.remember_meta(guid, meta)
+    return meta
 
 
 def _prewarm_search(request: Request, briefs: list[dict],
@@ -1638,7 +1666,9 @@ async def person_list_route(guid: str, request: Request):
         except Exception as exc:
             runtime.log(f"borrow person error: {type(exc).__name__}")
     if not people:
-        people = fake.person_list(brief)["list"]
+        # 演员头像不在 brief 里：详情页算过就命中内存，没算过就短等豆瓣。
+        meta = await _series_meta(request, brief)
+        people = fake.person_list(brief, meta)["list"]
     return JSONResponse(fake.ok({"total": len(people), "list": people[:40]}))
 
 

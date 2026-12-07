@@ -33,6 +33,7 @@ _OK_TTL = 86400.0          # 命中的元数据留 1 天（豆瓣条目很少变
 _FAIL_TTL = 600.0          # 未命中只负缓存 10 分钟，避免把偶发失败锁死
 _TIMEOUT = 2.5
 _STILLS = 3                # 剧照最多取几张（详情页只用第一张做横版背景）
+_CREDITS = "/credits?count=12"   # 演职员（带演员头像，详情接口的 actors 没有）
 
 
 def _norm(text) -> str:
@@ -91,21 +92,38 @@ def _runtime_of(durations) -> int:
 
 
 def _still(image) -> str:
-    """剧照取 large；部分 CDN 回的是带签名参数的 URL，原样保留。"""
+    """取图片地址：剧照是 ``{large: {url: ...}}``，演职员头像是 ``{large: url}``。"""
     if not isinstance(image, dict):
         return ""
     for key in ("large", "normal", "raw"):
-        url = str((image.get(key) or {}).get("url") or "")
+        value = image.get(key)
+        url = str((value.get("url") if isinstance(value, dict) else value) or "")
         if url.startswith("http"):
             return url
     return ""
 
 
-def _to_meta(row: dict, stills: list) -> dict:
+def _avatars_of(credits: dict) -> dict:
+    """演职员列表 -> {姓名: 头像外链}（credits 接口每项带 avatar）。"""
+    out: dict = {}
+    for item in (credits.get("items") or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = _still(item.get("avatar"))
+        if name and url:
+            out[name] = url
+    return out
+
+
+def _to_meta(row: dict, stills: list, credits: dict | None = None) -> dict:
     """rexxar 行 -> fake.detail_item 认得的 meta 结构（与 TMDB 同名）。"""
     pic = row.get("pic") if isinstance(row.get("pic"), dict) else {}
     rating = row.get("rating") if isinstance(row.get("rating"), dict) else {}
-    cast = [{"name": str(a.get("name") or "").strip()}
+    # 详情接口的 actors 只有姓名；头像在 credits 接口里，按姓名对齐。
+    avatars = _avatars_of(credits or {})
+    cast = [{"name": str(a.get("name") or "").strip(),
+             "avatar": avatars.get(str(a.get("name") or "").strip(), "")}
             for a in (row.get("actors") or [])
             if isinstance(a, dict) and str(a.get("name") or "").strip()]
     directors = [str(d.get("name") or "").strip()
@@ -119,6 +137,8 @@ def _to_meta(row: dict, stills: list) -> dict:
         "overview": str(row.get("intro") or "").strip(),
         "genres": [str(g).strip() for g in (row.get("genres") or []) if str(g).strip()],
         "cast": cast[:8],
+        # credits 里所有人的头像（含导演），person/list 给导演行兜底用。
+        "avatars": avatars,
         "director": " / ".join(directors[:3]),
         "poster": str(pic.get("large") or ""),
         "backdrop": stills[0] if stills else "",
@@ -133,11 +153,11 @@ def _to_meta(row: dict, stills: list) -> dict:
 
 
 async def _rexxar(client: httpx.AsyncClient, kind: str, sid: str,
-                  stills: int = 0) -> dict:
+                  stills: int = 0, path: str = "") -> dict:
     ref = f"https://m.douban.com/{kind}/subject/{sid}/"
     headers = {"User-Agent": _UA_MOBILE, "Referer": ref,
                "Accept": "application/json, text/plain, */*"}
-    path = "" if not stills else f"/photos?count={stills}"
+    path = path or ("" if not stills else f"/photos?count={stills}")
     resp = await client.get(_REXXAR.format(kind=kind, sid=sid) + path,
                             headers=headers, timeout=_TIMEOUT)
     if resp.status_code != 200:
@@ -189,13 +209,14 @@ async def _fetch(client: httpx.AsyncClient, title, year, is_tv: bool,
         entry = _match(entries, title, year) if isinstance(entries, list) else None
         kind, sid = _kind_of(entry, is_tv) if entry else ("", "")
         if sid:
-            row, photos = await asyncio.gather(
+            row, photos, credits = await asyncio.gather(
                 _rexxar(client, kind, sid),
-                _rexxar(client, kind, sid, _STILLS))
+                _rexxar(client, kind, sid, _STILLS),
+                _rexxar(client, kind, sid, path=_CREDITS))
             stills = [u for u in (_still(p.get("image")) for p in
                                   (photos.get("photos") or [])[:4]) if u]
             if row:
-                data = _to_meta(row, stills)
+                data = _to_meta(row, stills, credits)
     except Exception:
         data = {}
     with _LOCK:

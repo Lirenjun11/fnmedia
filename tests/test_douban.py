@@ -7,7 +7,10 @@ from pathlib import Path
 import httpx
 
 import douban
+import fake
 import hls
+
+IMG = "https://img3.doubanio.com/view/celebrity/m/public/p"
 
 SUGGEST = [{"title": "不能说的秘密", "year": "2026",
             "url": "https://movie.douban.com/subject/368/",
@@ -201,6 +204,8 @@ class DoubanInflightTest(unittest.TestCase):
                 return httpx.Response(200, json=SUGGEST)
             if path.endswith("/photos"):
                 return httpx.Response(200, json=PHOTOS)
+            if path.endswith("/credits"):
+                return httpx.Response(200, json={"items": []})
             calls["detail"] += 1
             return httpx.Response(200, json=ROW)
 
@@ -239,6 +244,140 @@ class DoubanInflightTest(unittest.TestCase):
         self.assertEqual(started["n"], 1)
         self.assertTrue(any(v[1] for v in cache.values()),
                         "后台完成后必须落缓存，否则下次还得重新等")
+
+
+class SeasonMetaTest(unittest.TestCase):
+    """选集页（季卡）要带海报/评分/简介：详情页算过的元数据直接复用。"""
+
+    def setUp(self):
+        fake._ITEM_META.clear()
+
+    def _brief(self):
+        return {"guid": "c" * 32, "title": "伟大的长征", "is_tv": True,
+                "year": "2026", "episodes": 2,
+                "lines": {"L1": [{"title": "第1集", "url": "http://x/1.m3u8",
+                                  "direct": True}]},
+                "line_names": ["L1"], "poster": ""}
+
+    def test_season_card_uses_meta_images(self):
+        rows = fake.season_list(self._brief(), {
+            "poster": "https://img1.doubanio.com/p.jpg",
+            "backdrop": "https://img1.doubanio.com/b.jpg",
+            "overview": "简介正文", "vote_average": 8.3, "runtime": 45})
+        row = rows[0]
+        self.assertTrue(row["poster"].startswith("/online/"))
+        self.assertTrue(row["backdrops"].startswith("/online/"))
+        self.assertEqual(row["vote_average"], "8.3")
+        self.assertEqual(row["overview"], "简介正文")
+        self.assertEqual(row["runtime"], 45)
+
+    def test_detail_meta_is_reused_by_season(self):
+        brief = self._brief()
+        fake.detail_item(brief, {"poster": "https://img1.doubanio.com/p.jpg",
+                                 "vote_average": 9.1, "overview": "长简介"})
+        meta = fake.item_meta(brief["guid"])
+        self.assertEqual(meta["vote_average"], 9.1)
+        row = fake.season_list(brief, meta)[0]
+        self.assertEqual(row["vote_average"], "9.1")
+        self.assertEqual(row["overview"], "长简介")
+
+    def test_season_card_without_meta_falls_back(self):
+        row = fake.season_list(self._brief())[0]
+        self.assertEqual(row["poster"], "")
+        self.assertEqual(row["vote_average"], "0")
+
+    def test_season_card_play_targets_first_episode(self):
+        row = fake.season_list(self._brief())[0]
+        self.assertEqual(row["can_play"], 1)
+        self.assertTrue(row["play_item_guid"])
+        self.assertNotEqual(row["play_item_guid"], row["guid"])
+
+    def test_season_card_without_lines_is_not_playable(self):
+        brief = self._brief()
+        brief["lines"] = {}
+        brief["line_names"] = []
+        row = fake.season_list(brief)[0]
+        self.assertEqual(row["can_play"], 0)
+        self.assertEqual(row["play_item_guid"], "")
+
+    def test_season_card_resume_points_to_watched_episode(self):
+        brief = self._brief()
+        brief["lines"] = {"L1": [{"title": f"第{i + 1}集",
+                                  "url": f"http://x/{i}.m3u8",
+                                  "direct": True} for i in range(3)]}
+        row = fake.season_list(brief, {}, resume=1)[0]
+        self.assertEqual(row["play_item_guid"], fake.episode_guid(brief["guid"], 1))
+        # resume 越界时收敛到最后一集，不能抛异常
+        row = fake.season_list(brief, {}, resume=99)[0]
+        self.assertEqual(row["play_item_guid"], fake.episode_guid(brief["guid"], 2))
+
+
+class EpisodeIntroTest(unittest.TestCase):
+    """分集简介：第一集给整剧简介，其余不再复制同一段；源站有分集标题就用。"""
+
+    def setUp(self):
+        fake._ITEM_META.clear()
+
+    def _brief(self, titles=("第01集", "第02集", "第03集")):
+        return {"guid": "d" * 32, "title": "伟大的长征", "is_tv": True,
+                "year": "2026", "overview": "整部剧的简介正文",
+                "lines": {"L1": [{"title": t, "url": f"http://x/{i}.m3u8",
+                                  "direct": True} for i, t in enumerate(titles)]},
+                "line_names": ["L1"], "poster": ""}
+
+    def test_first_episode_keeps_full_overview(self):
+        rows = fake.episode_list(self._brief())
+        self.assertEqual(rows[0]["overview"], "整部剧的简介正文")
+        self.assertEqual(rows[0]["title"], "第1集")
+
+    def test_other_episodes_do_not_repeat_overview(self):
+        rows = fake.episode_list(self._brief())
+        self.assertEqual(rows[1]["overview"], "第 2 集 · 共 3 集")
+        self.assertNotEqual(rows[1]["overview"], rows[2]["overview"])
+
+    def test_episode_title_becomes_intro_when_present(self):
+        brief = self._brief(("第01集", "第02集 血战湘江", "第03集"))
+        row = fake.episode_list(brief)[1]
+        self.assertEqual(row["title"], "血战湘江")
+        self.assertTrue(row["overview"].startswith("血战湘江"))
+        self.assertIn("整部剧的简介正文", row["overview"])
+
+
+class CastAvatarTest(unittest.TestCase):
+    """演员表要带头像：详情接口的 actors 只有姓名，头像来自 credits 接口。"""
+
+    def setUp(self):
+        douban._CACHE.clear()
+        fake._CAST_AVATAR.clear()
+
+    def test_credits_avatar_merged_into_cast(self):
+        credits = {"items": [
+            {"name": "周杰伦", "avatar": {"large": IMG + "a.jpg"}},
+            {"name": "桂纶镁", "avatar": {"large": IMG + "b.jpg"}},
+            {"name": "导演甲", "avatar": {"large": IMG + "c.jpg"}},
+        ]}
+        row = {**ROW, "actors": [{"name": "周杰伦"}, {"name": "桂纶镁"}]}
+        meta = douban._to_meta(row, [], credits)
+        self.assertEqual([c["name"] for c in meta["cast"]], ["周杰伦", "桂纶镁"])
+        self.assertTrue(meta["cast"][0]["avatar"].endswith("a.jpg"))
+        self.assertTrue(meta["cast"][1]["avatar"].endswith("b.jpg"))
+
+    def test_missing_avatar_stays_empty(self):
+        meta = douban._to_meta({**ROW, "actors": [{"name": "周杰伦"}]}, [],
+                               {"items": []})
+        self.assertEqual(meta["cast"][0]["avatar"], "")
+
+    def test_person_list_uses_proxied_avatar(self):
+        guid = "a" * 32
+        fake.detail_item({"guid": guid, "title": "不能说的秘密"},
+                         {"cast": [{"name": "周杰伦", "avatar": IMG + "a.jpg"}]})
+        rows = fake.person_list({"guid": guid, "actor": "周杰伦"})["list"]
+        self.assertTrue(rows[0]["profile_path"].startswith("/online/"))
+        self.assertTrue(rows[0]["profile_path"].endswith(".jpg"))
+
+    def test_person_list_without_cast_has_no_avatar(self):
+        rows = fake.person_list({"guid": "b" * 32, "actor": "周杰伦"})["list"]
+        self.assertEqual(rows[0]["profile_path"], "")
 
 
 if __name__ == "__main__":
