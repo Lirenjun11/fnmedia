@@ -24,6 +24,7 @@ import catalog as catalog_mod
 import charts
 import cms
 import config
+import danmaku
 import douban
 import drpy
 import fake
@@ -108,6 +109,244 @@ async def _vlib_worker(app: FastAPI) -> None:
         await asyncio.sleep(600)
 
 
+# ---------------------------------------------------------------- 弹幕接线
+def _dm_boot() -> None:
+    """弹幕组件自启：没装就后台装（首次几分钟），装了就拉起子进程。
+
+    安装 / 启动都极慢（npm install、等端口 25 秒），必须在后台跑：放进
+    lifespan 同步等就会让整个服务起不来，搜索和播放一起被拖死。
+    """
+    try:
+        if not config.get().get("danmaku_enabled"):
+            return
+    except Exception:
+        return
+
+    async def run() -> None:
+        try:
+            if not danmaku.installed():
+                # 首次安装要下源码 + npm install（几分钟、上百 MB），只在用户/
+                # 部署脚本显式触发时做，不在每次重启时自动跑。
+                if danmaku.external():
+                    return
+                runtime.log("danmaku: 未安装 danmu_api，"
+                            "调用 /v/api/ext/danmaku/install 安装")
+                return
+            if config.get().get("danmaku_autostart", True):
+                if not danmaku.running():
+                    ok = await danmaku.ensure_running()
+                    runtime.log(f"danmaku: 子进程{'已就绪' if ok else '未就绪'}")
+        except Exception as exc:  
+            runtime.log(f"danmaku boot failed: {type(exc).__name__}")
+
+    try:
+        asyncio.get_running_loop().create_task(run())
+    except RuntimeError:
+        pass
+
+
+_DM_INJECT_MARK = "/v/danmaku/inject.js"
+_DM_INJECT_TAG = f'<script src="{_DM_INJECT_MARK}" defer></script>'.encode()
+_DM_JS_FILE = Path(__file__).resolve().parent / "assets" / "danmaku" / "inject.js"
+
+
+def _dm_inject_body(resp: Response) -> Response | None:
+    """往官方 Web 首页/播放页的 HTML 里塞浮层脚本；返回 None 表示不改。
+
+    官方 Web 前端由 nginx 全部转到本进程的 socket（实测 /v/video/<guid>
+    回的就是 4KB 的 SPA HTML），所以不用碰静态文件，改响应体即可。
+    """
+    if resp.status_code != 200:
+        return None
+    if "text/html" not in (resp.headers.get("content-type") or "").lower():
+        return None
+    raw = bytes(getattr(resp, "body", b"") or b"")
+    if not raw or _DM_INJECT_MARK.encode() in raw:
+        return None
+    pos = raw.lower().rfind(b"</body>")
+    body = raw[:pos] + _DM_INJECT_TAG + raw[pos:] if pos >= 0 else raw + _DM_INJECT_TAG
+    # httpx 已把 gzip/deflate 解开，原 content-encoding/length 对不上，必须剔除。
+    headers = {k: v for k, v in resp.headers.items()
+               if k.lower() not in ("content-length", "content-encoding")}
+    headers["content-length"] = str(len(body))
+    return Response(content=body, status_code=200, headers=headers,
+                    media_type="text/html; charset=utf-8")
+
+
+def _dm_sub_entry(request: Request, title: str, season: int, episode: int,
+                  media_guid: str = "", fmt: str = "vtt") -> dict | None:
+    """一条「弹幕」字幕流（官方 subtitle_streams 数组里的元素）。
+
+    手机 App 的「字幕列表」读的是**流信息**里的这份数组，不是 play/info：
+    只往 play/info 塞，面板依旧显示「当前没有字幕可设置」。
+    """
+    if not title:
+        return None
+    try:
+        if not config.get().get("danmaku_native_sub", True):
+            return None
+    except Exception:
+        return None
+    if not danmaku.available() or fake.is_browser_client(_ua(request)):
+        return None
+    fmt = "vtt" if str(fmt).lower() == "vtt" else "srt"
+    guid = danmaku.sub_guid(title, season, episode, fmt)
+    # 格式必须落在客户端认的枚举里（官方按 format 过滤外挂字幕）。
+    # 两条轨一起挂：iOS 原生播放器只吃 VTT，ffmpeg/ijk 系对 SRT 更稳，
+    # 让用户在字幕菜单里挑一条能用即可，不用我们猜客户端实现。
+    codec, pix = ("webvtt", "vtt") if fmt == "vtt" else ("subrip", "srt")
+    return {
+        "guid": guid, "title": f"弹幕 {fmt.upper()}", "media_guid": media_guid,
+        "codec_name": codec, "codec_type": "subtitle", "pix_fmt": pix,
+        "format": fmt, "index": 0, "language": "chi",
+        "is_default": 0, "isDefault": False,
+        "is_external": 1, "isExternal": True,
+        "forced": 0, "duration": 0, "status": "1",
+        "filepath": "", "create_time": 0, "update_time": 0,
+        "link": f"/v/api/v1/subtitle/raw/{guid}",
+    }
+
+
+# 弹幕接口冷启动要搜片名 + 拉评论，实测 5~6 秒。App 选中字幕轨时是同步等
+# 这一次请求的，慢一点就被它当成「字幕文件解析失败」。所以一挂上字幕轨就
+# 后台把这一集的弹幕预热好，用户点选时基本是内存直出。
+_DM_WARMING: set[str] = set()
+
+
+def _dm_warm(title: str, season: int, episode: int) -> None:
+    if not title:
+        return
+    key = f"{title}|{season}|{episode}"
+    if key in _DM_WARMING:
+        return
+    _DM_WARMING.add(key)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:              # 单测里没有事件循环，跳过预热
+        _DM_WARMING.discard(key)
+        return
+
+    async def run() -> None:
+        try:
+            await danmaku.for_title(title, season, episode)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            _DM_WARMING.discard(key)
+
+    loop.create_task(run())
+
+
+def _dm_push_sub(holder: dict, request: Request, title: str,
+                 season: int, episode: int, media_guid: str = "") -> None:
+    """把「弹幕」追加进 holder["subtitle_streams"]（VTT + SRT 各一条，按 guid 去重）。"""
+    if not isinstance(holder, dict):
+        return
+    streams = holder.get("subtitle_streams")
+    if not isinstance(streams, list):
+        streams = []
+        holder["subtitle_streams"] = streams
+    added = 0
+    for fmt in ("vtt", "srt"):
+        entry = _dm_sub_entry(request, title, season, episode, media_guid, fmt)
+        if not entry:
+            continue
+        if not any(str(s.get("guid") or "") == entry["guid"] for s in streams):
+            streams.append(entry)
+            added += 1
+    if added:
+        _dm_warm(title, season, episode)
+
+
+def _dm_stamp_streams(data, request: Request, brief: dict, index: int,
+                      media_guid: str = "") -> None:
+    """给 stream / stream_list 的 data 挂弹幕字幕流（App 字幕列表的数据源）。"""
+    if not isinstance(data, dict):
+        return
+    brief = brief if isinstance(brief, dict) else {}
+    title = str(brief.get("title") or "")
+    if brief.get("is_tv"):
+        _dm_push_sub(data, request, title, 1, int(index or 0) + 1, media_guid)
+    else:
+        _dm_push_sub(data, request, title, 0, 0, media_guid)
+
+
+def _dm_stamp_play(payload: dict, request: Request, title: str,
+                   season: int, episode: int) -> None:
+    """给 play/info 的 data 挂一条「弹幕」外部字幕轨。
+
+    官方 App 的播放器（ijkplayer + 静态 libass）能渲染 ASS 的 \\move 动画，
+    所以把弹幕写成 ASS 当外挂字幕下发，App 字幕菜单里就多一条「弹幕」，
+    选中即可看到滚动弹幕 —— 不用改包，也不动视频与清单。
+
+    网页端不挂：那边走 canvas 浮层，多一条字幕反而挡住官方字幕。
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or not title:
+        return
+    try:
+        if not config.get().get("danmaku_native_sub", True):
+            return
+    except Exception:
+        return
+    if fake.is_browser_client(_ua(request)):
+        return
+    item = data.get("item") if isinstance(data.get("item"), dict) else {}
+    # 官方已有字幕时也把「弹幕」列进菜单（用户可自己切），但默认仍留给官方字幕。
+    official = str(data.get("subtitle_guid")
+                   or item.get("subtitle_guid") or "").strip()
+    # 默认选中的这条用 VTT：iOS 原生播放器只认 WebVTT，别的格式它得自己转。
+    guid = danmaku.sub_guid(title, season, episode, "vtt")
+    # 相对地址：App 会按自己配置的服务器地址（含 5666 端口）解析；
+    # 用 Host 拼绝对地址会丢掉反代没透传的端口，字幕请求直接 404。
+    # 走 raw：播放器直接 GET 这份裸字幕；/subtitle/dl 让给客户端字幕面板取 JSON。
+    link = f"/v/api/v1/subtitle/raw/{guid}"
+    # 官方 App 的字幕菜单读的是 subtitle_streams（play/info 的 item 是影片/
+    # 剧集详情对象，自带一个空数组）。只往顶层 data 里塞，菜单里一条都不出现。
+    for holder in (data, item):
+        _dm_push_sub(holder, request, title, season, episode,
+                     str(data.get("media_guid") or ""))
+    if official:
+        return
+    for holder in (data, item):
+        holder["subtitle_guid"] = guid
+        holder["is_subtitle_external"] = 1
+        holder["subtitle_link"] = link
+
+
+def _dm_fill_play_subs(payload: dict, request: Request, brief: dict,
+                       index: int, body: dict) -> None:
+    """play/play 响应里回填弹幕字幕，否则 App 认定「本条无字幕」不加载。
+
+    play/info 只负责把「弹幕」列进字幕菜单；用户选中后客户端发 play/play，
+    播放器读的是这个响应里的 is_subtitle_external / subtitle_link。这里不填，
+    菜单里就算有「弹幕」，选中也是空的——手机上表现为「没有弹幕」。
+    """
+    data = payload.get("data")
+    if not isinstance(data, dict) or not danmaku.available():
+        return
+    try:
+        if not config.get().get("danmaku_native_sub", True):
+            return
+    except Exception:
+        return
+    if fake.is_browser_client(_ua(request)):
+        return
+    title = str(brief.get("title") or "")
+    if not title:
+        return
+    guid = (danmaku.sub_guid(title, 1, index + 1, "vtt") if brief.get("is_tv")
+            else danmaku.sub_guid(title, 0, 0, "vtt"))
+    want = str(body.get("subtitle_guid") or "").strip()
+    # 客户端明确选了官方字幕就让位，保留用户原本的选择。
+    if want and not want.startswith(danmaku.SUB_PREFIX):
+        return
+    data["subtitle_guid"] = guid
+    data["is_subtitle_external"] = 1
+    data["subtitle_link"] = f"/v/api/v1/subtitle/raw/{guid}"
+    data["subtitle_index"] = 0
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.up = upstream.make_client(
@@ -142,6 +381,7 @@ async def lifespan(app: FastAPI):
                 f"playcache={played} browse={browsed}")
     worker = asyncio.create_task(_auto_update_worker())
     vlib_worker = asyncio.create_task(_vlib_worker(app))
+    _dm_boot()
     try:
         yield
     finally:
@@ -345,6 +585,43 @@ def _is_direct_media(url: str) -> bool:
     return ".m3u8" not in path and path.endswith(_DIRECT_EXT)
 
 
+def _hg_compat_for_browser(request: Request, url: str) -> str:
+    """网页端播放红果时换到 compat（H.264 360P）档。
+
+    实测红果 /api/stream 的 auto/1080p/720p/540p/360p **全部是 HEVC
+    （hvc1）**，只有 ``q=compat`` 是 H.264。浏览器（MSE 没有 HEVC 解码器）
+    只会解出音轨，画面全黑 —— 这就是「网页端只有声音没有画面」的原因。
+    只换本次取流地址，不写回 brief：App 仍然走 HEVC 高清档。
+    """
+    text = str(url or "")
+    if hongguo.STREAM_MARK not in text:
+        return text
+    if not fake.is_browser_client(_ua(request)):
+        return text
+    return hongguo.compat_url(text) or text
+
+
+def _hg_stream_meta(request: Request, brief: dict, guid: str,
+                    line: int, index: int) -> dict:
+    """stream / stream-list 上报的画质元数据（红果按客户端能力分档）。
+
+    网页端一律按 compat（H.264 360P）上报，与 ``_hg_compat_for_browser``
+    实际取到的流保持一致；App 仍用 HLS 清单元数据或上次播放记住的 HEVC 档。
+    """
+    meta = hls.get_playlist_meta((guid, line, index))
+    source = hongguo.find_source(str((brief or {}).get("provider") or ""))
+    if not (source and hongguo.enabled(source)):
+        return meta or {}
+    if fake.is_browser_client(_ua(request)):
+        return dict(meta or {}, **hongguo.compat_meta())
+    if not (meta or {}).get("height"):
+        hg_meta = (hongguo.cached_quality_for_episode(brief, index)
+                   or hongguo.cached_quality_for_source(source))
+        if hg_meta:
+            meta = dict(meta or {}, **hg_meta)
+    return meta or {}
+
+
 def _err(msg: str, status: int = 404) -> JSONResponse:
     return JSONResponse({"code": -1, "msg": msg, "data": None}, status_code=status)
 
@@ -491,6 +768,9 @@ async def item_detail(guid: str, request: Request):
         if not brief:
             return await _passthrough(request)
         row = playstate.apply(fake.episode_item(brief, ep[1]), guid)
+        # 单集详情也带一条「弹幕」字幕流：App 的字幕面板会读到它。
+        _dm_push_sub(row, request, brief.get("title") or "", 1, ep[1] + 1,
+                     fake.ep_media_guid(guid))
         return JSONResponse(fake.ok(fake.normalize_detail(row, _ua(request))))
     tv_guid = store.resolve_season(guid)
     if tv_guid:
@@ -567,6 +847,10 @@ async def _item_title_detail(brief: dict, guid: str, request: Request):
     # 直连图床被防盗链拦掉，详情页顶部背景只剩黑色。
     detail = fake.adopt_images(detail)
     detail = playstate.apply(detail, guid)
+    if not brief.get("is_tv"):
+        # 单集影片的详情同样挂一条「弹幕」，面板才不是空的。
+        _dm_push_sub(detail, request, brief.get("title") or "", 0, 0,
+                     fake.media_guid(guid))
     total = time.monotonic() - t0
     if total > 0.8:
         # 只在慢的时候记一行：进详情到底慢在补线路、豆瓣还是借库，一眼定位。
@@ -718,20 +1002,13 @@ async def _stream_list_impl(guid: str, request: Request):
         mg, vg = fake.ep_media_guid(eg), fake.ep_video_guid(eg)
     else:
         mg, vg = fake.media_guid(guid), fake.video_guid(guid)
-    meta = hls.get_playlist_meta((tv_guid, 0, ep_index))
-    if not (meta or {}).get("height"):
-        # 红果的真实档位藏在播放响应头里。这次起播前还没解析到 HLS 元数据时，
-        # 用上次播放记住的档位回填，避免固定显示 1080P。
-        hg_meta = (hongguo.cached_quality_for_episode(brief, ep_index)
-                   or hongguo.cached_quality_for_source(
-                       hongguo.find_source(str(brief.get("provider") or ""))))
-        if hg_meta:
-            meta = dict(meta or {}, **hg_meta)
+    meta = _hg_stream_meta(request, brief, tv_guid, 0, ep_index)
     runtime.log(f"stream/list: {brief.get('title', '')[:30]} ep{ep_index + 1} "
                 f"lines={len(brief.get('line_names') or [])} "
                 f"ua={_ua(request)[:40]!r}")
-    return JSONResponse(fake.ok(
-        fake.stream_list_payload(brief, mg, vg, meta)))
+    data = fake.stream_list_payload(brief, mg, vg, meta)
+    _dm_stamp_streams(data, request, brief, ep_index, mg)
+    return JSONResponse(fake.ok(data))
 
 
 async def _body(request: Request) -> dict:
@@ -1529,7 +1806,15 @@ async def play_info_route(request: Request):
                 f"ep{index + 1} ts={pos} resume={pos > 0}")
     # 播放页一打开就开始抓清单，等播放器真正请求 media/range/preset 时已就绪。
     _prewarm_online(request, brief, canonical, index, 0)
-    return JSONResponse(fake.ok(fake.normalize_detail(info, _ua(request))))
+    payload = fake.ok(fake.normalize_detail(info, _ua(request)))
+    if danmaku.available():
+        # 单集影片统一 0/0：同一部片在不同接口会给出 (0,0)/(0,1)/(1,1)，
+        # 各生成一份 ASS，App 选到空的那份就等于没有弹幕。
+        if brief.get("is_tv"):
+            _dm_stamp_play(payload, request, brief.get("title") or "", 1, index + 1)
+        else:
+            _dm_stamp_play(payload, request, brief.get("title") or "", 0, 0)
+    return JSONResponse(payload)
 
 
 @app.post("/v/api/v1/play/setConfigByItem")
@@ -1641,11 +1926,14 @@ async def stream_post(request: Request):
     brief = await _online_brief(request, brief) or brief
     line = _line_from_body(brief, body)
     _prewarm_online(request, brief, guid, index, line)
-    meta = hls.get_playlist_meta((guid, line, index))
+    meta = _hg_stream_meta(request, brief, guid, line, index)
     data = fake.stream_payload(
         brief, mg,
         str(body.get("video_guid") or ref["video"]),
         meta, line)
+    # 手机 App 的字幕列表读这份 subtitle_streams：不挂上去，面板永远
+    # 「当前没有字幕可设置」，play/info 里塞多少条都没用。
+    _dm_stamp_streams(data, request, brief, index, mg)
     runtime.log(f"stream: {brief.get('title', '')[:30]} ep{index + 1} "
                 f"line={line}/{len(brief.get('line_names') or [])} "
                 f"bitrate={body.get('bitrate')!r} ua={_ua(request)[:40]!r}")
@@ -1713,6 +2001,8 @@ async def media_range_route(file_hash: str, request: Request):
     url = await _drpy_play_url(request, brief, line, index, url)
     if not str(url).startswith(("http://", "https://")):
         return Response(status_code=404)
+    # 网页端不支持 HEVC：红果换到 compat（H.264），否则只有声音没有画面。
+    url = _hg_compat_for_browser(request, url)
     is_hls = not _is_direct_media(url)
     runtime.log(f"media/range takeover: {brief.get('title', '')[:30]} "
                 f"ep{index + 1} line{line} -> {'hls' if is_hls else 'direct'}")
@@ -1836,9 +2126,11 @@ async def play_play(request: Request):
                 f"bitrate={body.get('bitrate')!r} auto={not explicit} "
                 f"start={start} mg={mg[:8]} {suffix} "
                 f"ua={_ua(request)[:40]!r}")
-    return JSONResponse(fake.play_response(
+    payload = fake.play_response(
         mg, str(body.get("video_guid") or ref["video"]),
-        link, "HLS" if is_hls else "MP4"))
+        link, "HLS" if is_hls else "MP4")
+    _dm_fill_play_subs(payload, request, brief, index, body)
+    return JSONResponse(payload)
 
 
 @app.get(f"{ONLINE}/{{mg}}/preset.m3u8")
@@ -2260,6 +2552,8 @@ async def direct_media(mg: str, request: Request):
         url = hls.ensure_public_target(picked[0])
     except ValueError:
         return Response(status_code=400)
+    # 网页端（preset 302 到这里）只能播 H.264，红果非 compat 档都是 HEVC。
+    url = _hg_compat_for_browser(request, url)
     # 红果：高清档被限流（503/空响应）时换 compat（360P）重取一次，
     # 宁可降档也别让播放器无限转圈。
     retry = ()
@@ -2390,6 +2684,124 @@ async def media_p(request: Request):
     return await _passthrough(request)
 
 
+# ---------------------------------------------------------------- 弹幕接口
+@app.get(_DM_INJECT_MARK)
+async def danmaku_inject_js():
+    """浮层脚本：官方播放页 HTML 里注入的就是它。"""
+    if not _DM_JS_FILE.exists():
+        return Response(status_code=404)
+    return Response(_DM_JS_FILE.read_bytes(),
+                    media_type="application/javascript",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/v/api/ext/danmaku/status")
+async def danmaku_status():
+    """浮层启动时先问一次：没装/没跑就完全不启用，绝不打扰官方页面。"""
+    return JSONResponse(fake.ok(danmaku.status()))
+
+
+@app.post("/v/api/ext/danmaku/comments")
+async def danmaku_comments(request: Request):
+    """按片名+季集取弹幕（归一化后给前端 canvas 用），失败一律返回空列表。"""
+    body = await _body(request)
+    title = str(body.get("title") or "").strip()
+    if not title:
+        return JSONResponse(fake.ok({"count": 0, "items": []}))
+    try:
+        season = int(body.get("season") or 0)
+        episode = int(body.get("episode") or 0)
+    except (TypeError, ValueError):
+        season = episode = 0
+    try:
+        data = await danmaku.for_title(title, season, episode)
+    except Exception as exc:  
+        runtime.log(f"danmaku comments failed: {type(exc).__name__}: {exc}")
+        data = {"count": 0, "items": [], "reason": f"{type(exc).__name__}"}
+    return JSONResponse(fake.ok(data))
+
+
+@app.post("/v/api/ext/danmaku/install")
+async def danmaku_install():
+    """装 danmu_api：几分钟的活，立刻返回，进度看 status。"""
+    try:
+        asyncio.get_running_loop().create_task(danmaku.install())
+    except RuntimeError:
+        pass
+    return JSONResponse(fake.ok({"started": True}))
+
+
+@app.post("/v/api/ext/danmaku/start")
+async def danmaku_start():
+    return JSONResponse(await asyncio.to_thread(danmaku.start))
+
+
+@app.post("/v/api/ext/danmaku/stop")
+async def danmaku_stop():
+    return JSONResponse(await asyncio.to_thread(danmaku.stop))
+
+
+def _dm_file_response(guid: str, text: str, fmt: str,
+                      *, attachment: bool = True) -> Response:
+    """按官方 ``/subtitle/dl/:guid`` 的真实形态回**裸文件**。
+
+    实测官方响应（真实外挂 srt）：
+        Content-Type: application/octet-stream
+        Content-Disposition: attachment; filename=<guid>.srt
+    客户端是下载文件后自己解析的。之前回 ``{code,data:"..."}`` 的 JSON，SRT
+    严格解析器第一行不是序号 → 「该字幕文件解析失败」；VTT 宽松解析器扫到
+    ``WEBVTT`` 但行被 JSON 转义成字面 ``\\r\\n`` → 零 cue，不报错也不显示。
+    """
+    ext = "vtt" if str(fmt).lower() == "vtt" else "srt"
+    media = ("text/vtt; charset=utf-8" if ext == "vtt"
+             else "application/octet-stream")
+    headers = {"Cache-Control": "no-store"}
+    if attachment:
+        headers["Content-Disposition"] = f"attachment; filename={guid}.{ext}"
+    return Response(text.encode("utf-8"), media_type=media, headers=headers)
+
+
+@app.api_route("/v/api/v1/subtitle/dl/{guid}",
+               methods=["GET", "POST"])
+async def subtitle_danmaku(guid: str, request: Request):
+    """客户端字幕面板下载字幕内容（官方协议：裸文件流）。"""
+    parsed = danmaku.sub_decode(guid)
+    if not parsed:
+        return Response(status_code=404)
+    title, season, episode, fmt = parsed
+    text = await _dm_text(title, season, episode, fmt)
+    return _dm_file_response(guid, text, fmt)
+
+
+@app.get("/v/api/v1/subtitle/raw/{guid}")
+async def subtitle_danmaku_raw(guid: str):
+    """外挂字幕轨的裸文件（play/play 的 subtitle_link 指这里）。"""
+    parsed = danmaku.sub_decode(guid)
+    if not parsed:
+        return Response(status_code=404)
+    title, season, episode, fmt = parsed
+    text = await _dm_text(title, season, episode, fmt)
+    # 播放器按 URL 直接读，别给 attachment：那会提示下载而不是内联加载。
+    return _dm_file_response(guid, text, fmt, attachment=False)
+
+
+async def _dm_text(title: str, season: int, episode: int,
+                   fmt: str = "srt") -> str:
+    try:
+        data = await danmaku.for_title(title, season, episode)
+    except Exception as exc:  
+        runtime.log(f"danmaku sub failed: {type(exc).__name__}")
+        data = {"items": []}
+    try:
+        offset = float(config.get().get("danmaku_sub_offset") or 0)
+    except Exception:
+        offset = 0.0
+    # 没弹幕也要回一份合法字幕：空响应会让 App 报「字幕加载失败」。
+    if str(fmt).lower() == "vtt":
+        return danmaku.vtt_for_episode(data, offset=offset)
+    return danmaku.srt_for_episode(data, offset=offset)
+
+
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE",
                                               "PATCH", "HEAD", "OPTIONS"])
 async def catch_all(full_path: str, request: Request):
@@ -2411,4 +2823,16 @@ async def catch_all(full_path: str, request: Request):
                 return JSONResponse({"code": 0, "msg": "", "data": {}})
         except (ValueError, AttributeError):
             pass
+    # 官方 Web 页面：只在「浏览器导航」时走缓冲版（HTML 才几 KB），
+    # 其余请求一律继续流式，别把媒体字节读进内存。
+    if request.method == "GET" and "text/html" in (request.headers.get("accept") or "").lower():
+        try:
+            if danmaku.available():
+                resp = await _passthrough(request)
+                injected = _dm_inject_body(resp)
+                if injected is not None:
+                    return injected
+                return resp
+        except Exception as exc:  
+            runtime.log(f"danmaku inject skipped: {type(exc).__name__}")
     return await _passthrough_stream(request)

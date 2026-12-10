@@ -256,6 +256,15 @@ _QUALITY_SIZES = {
     "540p": (960, 540), "480p": (854, 480),
     "360p": (640, 360), "240p": (426, 240),
 }
+# 红果短剧是竖屏：档位说 1080p，实际画面是 1080x1920（实测 moov tkhd）。
+# 按 1920x1080 上报会让客户端按 16:9 裁切，竖屏画面被切到只剩中间一条。
+_PORTRAIT_SIZES = {
+    "4k": (2160, 3840), "2160p": (2160, 3840),
+    "2k": (1440, 2560), "1440p": (1440, 2560),
+    "1080p": (1080, 1920), "720p": (720, 1280),
+    "540p": (540, 960), "480p": (480, 854),
+    "360p": (360, 640), "240p": (240, 426),
+}
 # 官网直连失败时服务端降级到 compat（360P H.264），头里就是 compat。
 _QUALITY_ALIAS = {"compat": "360p"}
 
@@ -288,15 +297,21 @@ def episode_key(url: str) -> tuple[str, str, str] | None:
 
 
 def _quality_meta(quality: str, codec: str) -> dict | None:
-    """响应头档位 → stream/list 可直接使用的分辨率 / 编码。"""
+    """响应头档位 → stream/list 可直接使用的分辨率 / 编码。
+
+    宽高按**竖屏**换算：实测红果 1080p 的 moov tkhd 是 1080x1920，
+    按 1920x1080 上报会让网页端按 16:9 裁切，竖屏画面只剩中间一条。
+
+    codec 如实映射（auto/1080p/720p… 实测都是 hvc1，只有 compat 是 avc1）。
+    """
     label = str(quality or "").strip().lower()
     label = _QUALITY_ALIAS.get(label, label)
     if not label:
         return None
-    size = _QUALITY_SIZES.get(label)
+    size = _PORTRAIT_SIZES.get(label) or _QUALITY_SIZES.get(label)
     if not size and label.endswith("p") and label[:-1].isdigit():
         height = int(label[:-1])
-        size = (int(round(height * 16 / 9 / 2)) * 2, height)
+        size = (height, int(round(height * 16 / 9 / 2)) * 2)
     if not size:
         return None
     name = str(codec or "").strip().lower()
@@ -312,6 +327,11 @@ def reset_quality_cache() -> None:
     """测试 / 手动排障用：清空已记住的画质。"""
     _QUALITY.clear()
     _QUALITY_DEPLOY.clear()
+
+
+def compat_meta() -> dict:
+    """compat 档（H.264 360P 竖屏）的元数据：网页端只能播这一档。"""
+    return _quality_meta("compat", "h264") or {}
 
 
 def _prune(now: float) -> None:

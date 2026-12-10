@@ -85,14 +85,31 @@ DEFAULTS = {
     # 账号权限不会让任何账号瞬间失去内容，要限制谁再去单独取消勾选。
     "acl_default_visible": True,
     "acl_default_online": True,
+    # ---- 弹幕（依赖自托管 danmu_api，按需自动安装到 state/danmaku）----
+    # danmaku_enabled:    总开关。打开后播放页注入浮层、App 侧多一条「弹幕」字幕轨
+    # danmaku_autostart:  服务启动时自动拉起 danmu_api 子进程
+    # danmaku_api_base:   已有外部 danmu_api 实例就填地址，填了就不再本地安装
+    # danmaku_native_sub: 官方 App 里把弹幕做成 ASS 字幕轨（Web 端不用，走 canvas）
+    # danmaku_sub_offset: 字幕轨整体时间偏移（秒），对齐片头
+    "danmaku_enabled": True,
+    "danmaku_autostart": True,
+    "danmaku_api_base": "",
+    "danmaku_native_sub": True,
+    "danmaku_sub_offset": 0,
+    "danmaku_port": 19321,
+    # 弹幕字体大小（仅影响 ASS 字幕轨；网页浮层有自己的设置面板）
+    "danmaku_font_size": 44,
 }
 
 _NUMERIC = {"enabled_limit": (1, 200), "search_timeout": (0.5, 30.0),
             "search_concurrency": (1, 16), "play_timeout": (2.0, 30.0),
             "update_interval_hours": (1, 168), "adfilter_head_skip": (0.0, 120.0),
-            "search_debounce_ms": (0, 1000), "vlib_refresh_hours": (1, 24)}
+            "search_debounce_ms": (0, 1000), "vlib_refresh_hours": (1, 24),
+            "danmaku_port": (1024, 65535), "danmaku_font_size": (16, 72),
+            "danmaku_sub_offset": (-600, 600)}
 _INTEGERS = ("enabled_limit", "search_concurrency", "update_interval_hours",
-             "search_debounce_ms", "vlib_refresh_hours")
+             "search_debounce_ms", "vlib_refresh_hours", "danmaku_port",
+             "danmaku_font_size", "danmaku_sub_offset")
 _LOCK = threading.RLock()
 _cache: dict | None = None
 _mtime = 0.0

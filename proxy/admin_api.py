@@ -17,6 +17,7 @@ import cms
 import catalog
 import charts
 import config
+import danmaku
 import drpy
 import hls
 import hongguo
@@ -156,8 +157,27 @@ async def patch_config(request: Request):
             request.app.state.src,
             vlib.mapped_sources() or config.enabled_sources(),
             split=vlib.split_by_source()))
+    # 弹幕开关/端口一改就让组件跟上：关掉立刻停进程，打开按需拉起，
+    # 不用等扩展重启（用户在管理页勾完就该生效）。
+    if any(k in body for k in ("danmaku_enabled", "danmaku_autostart",
+                               "danmaku_api_base", "danmaku_port")):
+        asyncio.create_task(apply_danmaku(result))
     return ok({"config": {k: v for k, v in result.items()
                           if k != "admin_token"}})
+
+
+async def apply_danmaku(cfg: dict) -> None:
+    """把弹幕配置落到进程：总开关关 → 停；开 + 自启 → 懒启动。"""
+    try:
+        if not cfg.get("danmaku_enabled"):
+            await asyncio.to_thread(danmaku.stop)
+            return
+        if not cfg.get("danmaku_autostart", True):
+            return
+        if danmaku.external() or danmaku.installed():
+            await danmaku.ensure_running()
+    except Exception as exc:  # noqa: BLE001 - 后台任务不影响保存结果
+        runtime.log(f"danmaku apply failed: {type(exc).__name__}: {exc}")
 
 
 @router.post("/sources/hongguo")

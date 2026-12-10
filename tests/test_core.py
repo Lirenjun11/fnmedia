@@ -281,6 +281,18 @@ class FakeTest(unittest.TestCase):
         self.assertEqual(video2["codec_name"], "h264")
         self.assertEqual(video2["wrapper"], "MP4")
 
+    def test_stream_list_reports_portrait_aspect_ratio(self):
+        """竖屏短剧（1080x1920）不能上报 16:9：客户端会按横屏裁切画面。"""
+        video = fake.stream_list(dict(self.brief, primary_ext="mp4"), "mg", "vg",
+                                 {"width": 1080, "height": 1920,
+                                  "codec": "h264"})["video_streams"][0]
+        self.assertEqual(video["display_aspect_ratio"], "9:16")
+        self.assertEqual((video["coded_width"], video["coded_height"]),
+                         (1080, 1920))
+        wide = fake.stream_list(dict(self.brief), "mg", "vg",
+                                {"width": 1920, "height": 1080})
+        self.assertEqual(wide["video_streams"][0]["display_aspect_ratio"], "16:9")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,34 @@ export interface Config {
   acl_enabled: boolean;
   acl_subjects: AclSubject[];
   acl_grants: Record<string, AclGrant>;
+  // 弹幕：总开关、随服务自启、外部实例地址、App 侧 ASS 字幕轨、时间偏移、
+  // 本地 danmu_api 端口与字幕字号。
+  danmaku_enabled: boolean;
+  danmaku_autostart: boolean;
+  danmaku_api_base: string;
+  danmaku_native_sub: boolean;
+  danmaku_sub_offset: number;
+  danmaku_port: number;
+  danmaku_font_size: number;
+}
+
+/** 弹幕组件状态：本机 danmu_api 是否装好/在跑，或改用外部实例。 */
+export interface DanmakuStatus {
+  installed: boolean;
+  running: boolean;
+  external: boolean;
+  api_base: string;
+  base: string;
+  node: string;
+  port: number;
+  progress: {
+    running: boolean;
+    phase: string;
+    error: string;
+    started: number;
+  };
+  log: string;
+  var: string;
 }
 
 export interface AclSubject {
@@ -410,6 +438,21 @@ export const api = {
     request<AclProbe['discover']>('/v/api/ext/acl/discover', json('POST', {})),
   checkUpdate: (force = false) =>
     request<UpdateInfo>(`/v/api/ext/update/check${force ? '?force=1' : ''}`),
+  danmakuStatus: () => request<DanmakuStatus>('/v/api/ext/danmaku/status'),
+  // 安装是几分钟的活：立刻返回，进度轮询 status 的 progress。
+  danmakuInstall: () =>
+    request<{ started: boolean }>('/v/api/ext/danmaku/install', json('POST', {})),
+  danmakuStart: () => request<DanmakuStatus>('/v/api/ext/danmaku/start', json('POST', {})),
+  danmakuStop: () => request<DanmakuStatus>('/v/api/ext/danmaku/stop', json('POST', {})),
+  // 试取一条：不换播放页也能验证「片名 → 弹幕」这条链通不通。
+  danmakuProbe: (value: { title: string; season?: number; episode?: number }) =>
+    request<{
+      matched: boolean;
+      episode_id: number;
+      count: number;
+      items: { time: number; mode: number; color: number; text: string }[];
+      reason?: string;
+    }>('/v/api/ext/danmaku/comments', json('POST', value)),
   exportConfig: () => request<{ config: Config }>('/v/api/ext/export'),
   importConfig: (config: Config) =>
     request<{ config: Config }>('/v/api/ext/import', json('POST', { config })),

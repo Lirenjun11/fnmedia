@@ -55,6 +55,38 @@ class DoubanMetaTest(unittest.TestCase):
     def setUp(self):
         douban._CACHE.clear()
         douban._INFLIGHT.clear()
+        douban._NEXT_ALLOWED[0] = 0.0
+
+    def test_meta_matches_title_with_suffix(self):
+        """源站标题带「国语/HD」后缀时也要命中：电影详情没评分就是这里失配。"""
+        for title in ("不能说的秘密 国语", "不能说的秘密 HD1080p",
+                      "不能说的秘密(粤语版)"):
+            douban._CACHE.clear()
+            douban._NEXT_ALLOWED[0] = 0.0
+            data = asyncio.run(douban.meta(make_client(), title, "2026"))
+            self.assertEqual(data.get("vote_average"), 7.9, title)
+
+    def test_match_prefers_same_year(self):
+        entries = [{"title": "不能说的秘密", "year": "2007", "type": "movie",
+                    "id": "1", "url": "https://movie.douban.com/subject/1/"},
+                   {"title": "不能说的秘密", "year": "2026", "type": "movie",
+                    "id": "368", "url": "https://movie.douban.com/subject/368/"}]
+        hit = douban._match(entries, "不能说的秘密", "2026")
+        self.assertEqual(douban._kind_of(hit, False)[1], "368")
+
+    def test_loose_match_rejects_long_extra(self):
+        """长度差太大不做包含匹配，避免「名侦探柯南」配上剧场版长标题。"""
+        entries = [{"title": "名侦探柯南剧场版第27弹一百万美元的五棱星",
+                    "type": "movie", "id": "9",
+                    "url": "https://movie.douban.com/subject/9/"}]
+        self.assertIsNone(douban._match(entries, "名侦探柯南", ""))
+
+    def test_kind_respects_entry_type(self):
+        """is_tv 不能强行改写豆瓣的 type：以前会把 movie 条目塞进 tv 路径。"""
+        entry = {"title": "流浪地球2", "type": "movie", "id": "35267208"}
+        self.assertEqual(douban._kind_of(entry, True)[0], "movie")
+        tv = {"title": "狂飙", "type": "tv", "id": "35465232"}
+        self.assertEqual(douban._kind_of(tv, False)[0], "tv")
 
     def test_meta_fills_every_field(self):
         data = asyncio.run(douban.meta(make_client(), "不能说的秘密", "2026"))
@@ -91,6 +123,25 @@ class DoubanMetaTest(unittest.TestCase):
         data = asyncio.run(douban.meta(make_client(suggest_status=403),
                                       "不能说的秘密", "2026"))
         self.assertEqual(data, {})
+        # 请求失败不能落负缓存：否则一次 403 会把这部片锁死 10 分钟没元数据
+        self.assertEqual(douban._CACHE, {})
+
+    def test_movie_path_redirect_falls_back_to_tv(self):
+        """豆瓣把剧标成 movie 时，movie 路径 301，要自动换 tv 路径再取。"""
+        def handler(request):
+            if request.url.path.startswith("/j/subject_suggest"):
+                return httpx.Response(200, json=SUGGEST)
+            if request.url.path.startswith("/rexxar/api/v2/movie/"):
+                return httpx.Response(301)
+            if request.url.path.endswith("/photos"):
+                return httpx.Response(200, json=PHOTOS)
+            if request.url.path.endswith("/credits"):
+                return httpx.Response(200, json={"items": []})
+            return httpx.Response(200, json=ROW)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        data = asyncio.run(douban.meta(client, "不能说的秘密", "2026"))
+        self.assertEqual(data.get("vote_average"), 7.9)
 
     def test_cache_avoids_second_fetch(self):
         calls = {"n": 0}
@@ -193,6 +244,7 @@ class DoubanInflightTest(unittest.TestCase):
     def setUp(self):
         douban._CACHE.clear()
         douban._INFLIGHT.clear()
+        douban._NEXT_ALLOWED[0] = 0.0
 
     def test_concurrent_meta_shares_one_fetch(self):
         calls = {"suggest": 0, "detail": 0}

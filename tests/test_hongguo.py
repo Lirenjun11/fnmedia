@@ -283,7 +283,9 @@ class HongguoQualityCacheTest(unittest.TestCase):
         hongguo.remember_quality(url, "1080p", "hevc")
         meta = hongguo.cached_quality(url)
         self.assertEqual(meta["resolution"], "1080p")
-        self.assertEqual((meta["width"], meta["height"]), (1920, 1080))
+        # 红果短剧是竖屏（实测 moov tkhd 1080x1920），不是 1920x1080
+        self.assertEqual((meta["width"], meta["height"]), (1080, 1920))
+        # 高清档实测是 HEVC（hvc1），如实上报；网页端由 app 层换 compat
         self.assertEqual(meta["codec"], "hevc")
 
     def test_compat_header_maps_to_360p_h264(self):
@@ -291,7 +293,7 @@ class HongguoQualityCacheTest(unittest.TestCase):
         hongguo.remember_quality(url, "compat", "h264")
         meta = hongguo.cached_quality(url)
         self.assertEqual(meta["resolution"], "360p")
-        self.assertEqual((meta["width"], meta["height"]), (640, 360))
+        self.assertEqual((meta["width"], meta["height"]), (360, 640))
         self.assertEqual(meta["codec"], "h264")
 
     def test_quality_hook_reads_headers_case_insensitively(self):
@@ -485,6 +487,21 @@ class HongguoIntegrationTest(unittest.TestCase):
         self.assertFalse(appmod._is_direct_media("http://x/a.m3u8"))
         self.assertFalse(appmod._is_direct_media("http://x/watch/1"))
 
+    def test_browser_stream_switches_to_compat(self):
+        """网页端取流必须换 compat（H.264），App 保持原档（HEVC 高清）。"""
+        import app as appmod
+        from types import SimpleNamespace
+
+        url = hongguo.stream_url(SOURCE, "9001")
+        browser = SimpleNamespace(headers={
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36"})
+        phone = SimpleNamespace(headers={"user-agent": "okhttp/4.11 exoplayer"})
+        self.assertIn("q=compat", appmod._hg_compat_for_browser(browser, url))
+        self.assertEqual(appmod._hg_compat_for_browser(phone, url), url)
+        # 非红果地址不动
+        other = "http://x/a.m3u8?q=1080p"
+        self.assertEqual(appmod._hg_compat_for_browser(browser, other), other)
+
     def test_stream_list_fills_cached_hongguo_quality(self):
         """起播前 stream/list 用上次播放记住的真实档位，不再固定 1080P。"""
         import app as appmod
@@ -512,8 +529,43 @@ class HongguoIntegrationTest(unittest.TestCase):
             fake.episode_guid(guid, 1), request))
         video = json.loads(bytes(resp.body))["data"]["video_streams"][0]
         self.assertEqual(video["resolution_type"], "720p")
-        self.assertEqual((video["width"], video["height"]), (1280, 720))
+        # 红果短剧竖屏：720p = 720x1280；App（非浏览器 UA）走 HEVC 高清档
+        self.assertEqual((video["width"], video["height"]), (720, 1280))
         self.assertEqual(video["codec_name"], "hevc")
+
+    def test_stream_list_reports_compat_for_browser(self):
+        """网页端只能播 H.264：stream/list 要按 compat（360P）上报，
+        否则前端按 HEVC 建解码管道，表现为只有声音没有画面。"""
+        import app as appmod
+        import fake
+        from types import SimpleNamespace
+
+        hongguo.reset_quality_cache()
+        lines, _ = hongguo.lines_of(SOURCE, DETAIL)
+        guid = "e" * 32
+        brief = {"guid": guid, "provider": "hg_test", "vod_id": "100",
+                 "title": "示例短剧", "episodes": 2, "is_tv": True,
+                 "primary_ext": "mp4", "line_names": list(lines),
+                 "lines": {name: [{"title": e.title, "url": e.url,
+                                   "direct": e.direct, "headers": e.headers}
+                                  for e in eps]
+                           for name, eps in lines.items()}}
+        store = cms.TitleStore()
+        store.put_brief(brief)
+        hongguo.remember_quality(lines[list(lines)[0]][0].url, "1080p", "hevc")
+        request = SimpleNamespace(
+            headers={"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/120.0 Safari/537.36"},
+            app=SimpleNamespace(state=SimpleNamespace(store=store)))
+        resp = asyncio.run(appmod._stream_list_impl(
+            fake.episode_guid(guid, 0), request))
+        video = json.loads(bytes(resp.body))["data"]["video_streams"][0]
+        self.assertEqual(video["codec_name"], "h264")
+        self.assertEqual(video["resolution_type"], "360p")
+        self.assertEqual((video["width"], video["height"]), (360, 640))
+        self.assertEqual(video["display_aspect_ratio"], "9:16")
+        hongguo.reset_quality_cache()
         hongguo.reset_quality_cache()
 
 

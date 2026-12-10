@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import math
 import re
 from datetime import date, datetime
 
@@ -317,7 +318,7 @@ def _base_item(**kw):
         "status": "1", "ancestor_guid": "", "ancestor_name": "🌐在线资源",
         "ancestor_category": "TV", "ts": 0, "duration": 0,
         "single_child_guid": "", "file_name": "", "overview": "", "genres": [],
-        "path": "", "runtime": 0,
+        "path": "", "runtime": 0, "subtitle_streams": [],
     }
     row.update(kw)
     return row
@@ -438,6 +439,18 @@ def resolution_type(height: int) -> str:
     return "240p"
 
 
+def _aspect_ratio(width, height) -> str:
+    """按真实宽高算显示比例（竖屏短剧是 9:16，写死 16:9 会被客户端裁切）。"""
+    try:
+        w, h = int(width or 0), int(height or 0)
+    except (TypeError, ValueError):
+        return "16:9"
+    if w <= 0 or h <= 0:
+        return "16:9"
+    divisor = math.gcd(w, h)
+    return f"{w // divisor}:{h // divisor}"
+
+
 def stream_list(b: dict, mg: str, vg: str, meta: dict | None = None) -> dict:
     ext = b.get("primary_ext") or "m3u8"
     wrapper = "MP4" if ext == "mp4" else "HLS"
@@ -477,7 +490,8 @@ def stream_list(b: dict, mg: str, vg: str, meta: dict | None = None) -> dict:
             "resolution_type": resolution, "color_range_type": "SDR",
             "codec_name": codec_name, "codec_type": "video", "color_range": "tv",
             "profile": profile, "index": 0, "width": width, "height": height,
-            "coded_width": 0, "coded_height": 0, "display_aspect_ratio": "16:9",
+            "coded_width": width, "coded_height": height,
+            "display_aspect_ratio": _aspect_ratio(width, height),
             "pix_fmt": "yuv420p", "level": "40", "color_space": "",
             "color_transfer": "", "color_primaries": "",
             "duration": int(meta.get("duration") or 0),

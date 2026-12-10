@@ -34,6 +34,19 @@ _FAIL_TTL = 600.0          # 未命中只负缓存 10 分钟，避免把偶发�
 _TIMEOUT = 2.5
 _STILLS = 3                # 剧照最多取几张（详情页只用第一张做横版背景）
 _CREDITS = "/credits?count=12"   # 演职员（带演员头像，详情接口的 actors 没有）
+# 片名后缀噪声：源站标题常带「国语」「HD」「未删减」等，豆瓣条目标题没有，
+# 精确比较会全失配（表现就是电影详情页没有评分/分类）。
+_NOISE = ("国语版", "粤语版", "英语版", "国语", "粤语", "英语", "日语", "韩语",
+          "双语", "中字", "中文字幕", "中英字幕", "高清", "超清", "蓝光版",
+          "蓝光", "完整版", "未删减版", "未删减", "加长版", "导演剪辑版",
+          "剧场版", "tv版", "hdr", "bd", "hd", "webdl", "bluray", "remux")
+_RES_TAIL = re.compile(r"(?:2160|1080|720|480)[pi]?$")
+# suggest 接口连发会被限流（返回空数组）：空结果/失败后冷却一会儿再来。
+# 只对失败冷却，正常请求不排队 —— 详情页只有 1~3 秒预算，不能空等。
+_THROTTLE = threading.Lock()
+_NEXT_ALLOWED = [0.0]
+_COOLDOWN = 1.2
+_SUGGEST_RETRY_GAP = 0.4
 
 
 def _norm(text) -> str:
@@ -47,40 +60,106 @@ def _year_of(entry: dict):
 
 
 def _kind_of(entry: dict, is_tv: bool) -> tuple[str, str]:
-    """从 suggest 条目里取 (kind, subject_id)：优先解析 url，退回 type 推断。"""
+    """从 suggest 条目里取 (kind, subject_id)：优先解析 url，退回 type 推断。
+
+    ``type`` 要尊重：以前 ``is_tv=False`` 会把豆瓣标成 movie 的条目硬改成
+    tv（反之亦然），详细接口 301 到另一路径后拿到空数据。真正的类型修正由
+    ``_detail`` 在请求失败时换路径兜底。
+    """
     hit = _SUBJECT_RE.search(str(entry.get("url") or ""))
     if hit:
         return hit.group(1), hit.group(2)
     sid = str(entry.get("id") or "").strip()
     if not sid.isdigit():
         return "", ""
-    kind = "tv" if str(entry.get("type") or "").lower() in ("tv", "show") \
-        else ("tv" if is_tv else "movie")
-    return kind, sid
+    etype = str(entry.get("type") or "").lower()
+    if etype in ("tv", "show"):
+        return "tv", sid
+    if etype == "movie":
+        return "movie", sid
+    return ("tv" if is_tv else "movie"), sid
 
 
-def _match(entries, title: str, year) -> dict | None:
-    """按标题（去标点）+ 年份 ±1 匹配，宁缺勿错。"""
+def _strip_tail(title) -> str:
+    """去掉清晰度/语言/版本后缀，得到可宽松比较的标题。"""
+    s = _norm(title)
+    for _ in range(4):
+        before = s
+        for word in _NOISE:
+            if s.endswith(word) and len(s) > len(word):
+                s = s[:-len(word)]
+        s = _RES_TAIL.sub("", s)
+        if s == before:
+            break
+    return s
+
+
+_QUERY_TAIL = re.compile(
+    r"[\s\-_·]*[\[(（【]?(?:国语|粤语|英语|日语|韩语|双语|中字|中文字幕|"
+    r"中英字幕|高清|超清|蓝光|完整版|未删减版?|加长版|导演剪辑版|剧场版|"
+    r"HD|BD|WEB-?DL|BluRay|REMUX|HDR|4K|8K|\d{3,4}[Pi])[\]）】]?\s*$", re.I)
+
+
+def _query_of(title) -> str:
+    """给 suggest 用的查询词：带「国语 / HD1080p」后缀的标题豆瓣直接搜空，
+    必须先剥掉后缀再查（否则整条元数据丢失，电影详情就没评分）。
+    只去后缀，保留空格和标点（英文片名去掉空格会搜不到）。"""
+    s = str(title or "").strip()
+    for _ in range(3):
+        new = _QUERY_TAIL.sub("", s).strip(" -_·")
+        if new == s or not new:
+            break
+        s = new
+    return s
+
+
+def _match(entries, title: str, year, is_tv: bool = False) -> dict | None:
+    """按标题（去标点 + 去后缀）+ 年份 ±1 匹配，宁缺勿错。
+
+    打分而不是「相等才算命中」：源站标题常带「国语 / HD / 未删减」等后缀，
+    精确比较会把整条豆瓣数据丢掉（电影详情页没评分就是这么来的）。
+    包含匹配限制长度差，避免「流浪地球」吃掉「流浪地球2」。
+    """
     want = _norm(title)
     if not want:
         return None
+    loose = _strip_tail(title) or want
     try:
         year_num = int(str(year or "")[:4])
     except (TypeError, ValueError):
         year_num = None
-    fallback = None
+    best, best_score = None, 0
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if _norm(entry.get("title")) != want:
+        cand = _norm(entry.get("title"))
+        if not cand:
             continue
         official = _year_of(entry)
         if year_num and official and abs(official - year_num) > 1:
             continue
+        if cand == want:
+            score = 100
+        elif cand == loose or _strip_tail(entry.get("title")) == loose:
+            score = 90
+        elif loose and len(loose) >= 2 and (loose in cand or cand in loose):
+            longer, shorter = ((cand, loose) if len(cand) > len(loose)
+                               else (loose, cand))
+            if len(longer) - len(shorter) > 6:
+                continue
+            score = 70
+        else:
+            continue
         if year_num and official == year_num:
-            return entry
-        fallback = fallback or entry
-    return fallback
+            score += 20
+        elif year_num and official:
+            score += 5
+        # 类型只做加分项：豆瓣自己也常把剧标成 movie，真实类型以 url 为准。
+        if (str(entry.get("type") or "").lower() == "tv") == bool(is_tv):
+            score += 8
+        if score > best_score:
+            best, best_score = entry, score
+    return best
 
 
 def _runtime_of(durations) -> int:
@@ -169,6 +248,56 @@ async def _rexxar(client: httpx.AsyncClient, kind: str, sid: str,
     return data if isinstance(data, dict) else {}
 
 
+async def _suggest(client: httpx.AsyncClient, title) -> list | None:
+    """查标题候选。``None`` = 请求失败（限流/网络，不能当「没收录」缓存），
+    ``[]`` = 豆瓣确实没有这个标题。空结果会隔一会儿再试一次，因为豆瓣在
+    连发时经常先回一个空数组。
+    """
+    params = {"q": str(title or "")[:60]}
+    headers = {"User-Agent": _UA_MOBILE, "Referer": "https://movie.douban.com/"}
+    for attempt in range(2):
+        with _THROTTLE:
+            wait = max(0.0, _NEXT_ALLOWED[0] - time.monotonic())
+        if wait:
+            await asyncio.sleep(wait)
+        try:
+            resp = await client.get(_SUGGEST, params=params,
+                                    headers=headers, timeout=_TIMEOUT)
+        except Exception:  # noqa: BLE001 - 网络层失败同样不缓存
+            _cool_down()
+            return None
+        if resp.status_code != 200:
+            _cool_down()
+            return None
+        try:
+            entries = resp.json()
+        except ValueError:
+            _cool_down()
+            return None
+        if isinstance(entries, list) and entries:
+            return entries
+        if attempt == 0:
+            await asyncio.sleep(_SUGGEST_RETRY_GAP)
+    _cool_down()
+    return []
+
+
+def _cool_down() -> None:
+    """连发被限流后压一下节奏，避免后面每部片都拿到空数组。"""
+    with _THROTTLE:
+        _NEXT_ALLOWED[0] = time.monotonic() + _COOLDOWN
+
+
+async def _detail(client: httpx.AsyncClient, kind: str, sid: str) -> tuple[dict, str]:
+    """取详情；路径类型不对时（豆瓣常把剧标成 movie，movie 路径 301）换一种再试。"""
+    row = await _rexxar(client, kind, sid)
+    if row:
+        return row, kind
+    alt = "tv" if kind == "movie" else "movie"
+    row = await _rexxar(client, alt, sid)
+    return (row, alt) if row else ({}, kind)
+
+
 async def meta(client: httpx.AsyncClient, title, year,
                is_tv: bool = False) -> dict:
     """按标题查豆瓣，返回可与 TMDB 合并的元数据。取不到返回 ``{}``。
@@ -177,7 +306,7 @@ async def meta(client: httpx.AsyncClient, title, year,
     同一关键词的并发查询合并成一个任务（连点卡片不会叠出多份请求）；
     调用方超时退出**不会**取消它，后台跑完照样落缓存。
     """
-    keyword = _norm(title) + "|" + str(year or "") + "|" + ("tv" if is_tv else "m")
+    keyword = _norm(_query_of(title)) + "|" + str(year or "") + "|" + ("tv" if is_tv else "m")
     now = time.monotonic()
     with _LOCK:
         hit = _CACHE.get(keyword)
@@ -200,29 +329,30 @@ async def _fetch(client: httpx.AsyncClient, title, year, is_tv: bool,
     started = time.monotonic()
     data: dict = {}
     sid = ""
-    try:
-        resp = await client.get(_SUGGEST, params={"q": str(title or "")[:60]},
-                                headers={"User-Agent": _UA_MOBILE,
-                                         "Referer": "https://movie.douban.com/"},
-                                timeout=_TIMEOUT)
-        entries = resp.json() if resp.status_code == 200 else []
-        entry = _match(entries, title, year) if isinstance(entries, list) else None
+    kind = ""
+    entries = await _suggest(client, _query_of(title))
+    if entries is not None:
+        entry = _match(entries, title, year, is_tv) if entries else None
         kind, sid = _kind_of(entry, is_tv) if entry else ("", "")
         if sid:
-            row, photos, credits = await asyncio.gather(
-                _rexxar(client, kind, sid),
-                _rexxar(client, kind, sid, _STILLS),
-                _rexxar(client, kind, sid, path=_CREDITS))
-            stills = [u for u in (_still(p.get("image")) for p in
-                                  (photos.get("photos") or [])[:4]) if u]
-            if row:
-                data = _to_meta(row, stills, credits)
-    except Exception:
-        data = {}
-    with _LOCK:
-        _CACHE[keyword] = (time.monotonic(), data)
+            try:
+                row, kind = await _detail(client, kind, sid)
+                if row:
+                    photos, credits = await asyncio.gather(
+                        _rexxar(client, kind, sid, _STILLS),
+                        _rexxar(client, kind, sid, path=_CREDITS))
+                    stills = [u for u in (_still(p.get("image")) for p in
+                                          (photos.get("photos") or [])[:4]) if u]
+                    data = _to_meta(row, stills, credits)
+            except Exception:  # noqa: BLE001 - 详情失败按未命中处理
+                data = {}
+        # 请求层面成功（哪怕没匹配上）才写缓存：限流/断网不落盘，
+        # 否则一次 403 会把这部电影锁死 10 分钟没有任何元数据。
+        with _LOCK:
+            _CACHE[keyword] = (time.monotonic(), data)
     runtime.log(f"douban {str(title)[:16]!r} {(time.monotonic() - started) * 1000:.0f}ms "
-                f"sid={sid or '-'} fields={len(data)}")
+                f"sid={sid or '-'} kind={kind or '-'} fields={len(data)} "
+                f"cand={len(entries) if entries is not None else -1}")
     return data
 
 
