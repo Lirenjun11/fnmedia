@@ -97,7 +97,8 @@ export default function SubscriptionsPage({ boot, refresh, notify }: Props) {
         </div>
         <p className="card-sub">
           支持 Base58 编码的 api_site 配置、明文 JSON 配置；
-          拉取后整份替换订阅源，不做勾选筛选。
+          拉取后整份替换订阅源，不做勾选筛选。订阅里的远程 JS / PY 脚本会一并下载导入，
+          但默认停用 —— 脚本是第三方代码，请在「片源配置」确认来源后再手动启用。
         </p>
 
         <label className="field">订阅 URL</label>
@@ -161,6 +162,9 @@ export default function SubscriptionsPage({ boot, refresh, notify }: Props) {
         {report && (
           <div className="pill-row mt">
             <span className="badge ok">启用 {report.enabled}</span>
+            {!!report.scripts && (
+              <span className="badge brand">导入脚本 {report.scripts} 个（默认停用）</span>
+            )}
             <span className="pill">识别 {report.total} 条</span>
             <span className="pill">新增 {report.new_sources}</span>
             <span className="pill">跳过 {report.skipped}</span>

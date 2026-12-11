@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -28,13 +29,17 @@ from pathlib import Path
 import runtime
 
 KIND = "py"
-_MAX_CODE = 400_000
+_MAX_CODE = 800_000
 _CALL_TIMEOUT = 15.0
 _SEARCH_TIMEOUT = 12.0
 _DETAIL_TIMEOUT = 20.0
 # 同时最多 4 个子进程：20 个 py 源一起搜索时别把 NAS 打满。
 _SEM = asyncio.Semaphore(4)
 _WORKER = Path(__file__).resolve().parent / "pysrc_worker.py"
+# 子进程的工作目录：源会往相对路径写缓存（例如 .rysp_filter_cache.json），
+# 用应用根目录会被污染成「仓库里莫名多出文件」，统一丢到 state 下的临时目录。
+_ROOT = Path(__file__).resolve().parent.parent
+_SCRATCH = Path(os.environ.get("FNOS_MEDIA_STATE") or (_ROOT / "state")) / "pysrc"
 _MARK = "@@FNMEDIA@@"
 _HOST_RE = re.compile(
     r"""(?:\bHOST|\bHOST_URL|\bBASE_URL|\bhost)\s*=\s*["'](https?://[^"'\s]+)""")
@@ -45,6 +50,33 @@ _DIRECT_RE = re.compile(r"\.(?:m3u8|mp4|flv|mkv|mov|m4v)(?:$|[?#])", re.I)
 _DETAIL_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 _DETAIL_TTL = 60.0
 _DETAIL_MAX = 64
+
+
+_SIMPLE_FNS = ("home", "category", "detail", "search", "play")
+_DEF_RE = {name: re.compile(r"^\s*def\s+%s\s*\(" % name, re.M)
+           for name in _SIMPLE_FNS}
+
+
+def validate_code(text: str) -> str:
+    """录入 / 编辑 PY 源时的静态校验（不联网、不起进程）。
+
+    两种写法都收：TVBox 的 ``class Spider``，或参考项目那套简写
+    ``home(ctx) / category(...) / detail(...) / search(...) / play(...)``。
+    """
+    code = str(text or "")
+    if not code.strip():
+        raise ValueError("源码不能为空")
+    if len(code.encode("utf-8")) > _MAX_CODE:
+        raise ValueError("源码超过 800 KB")
+    try:
+        compile(code, "<py-source>", "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"源码语法错误：第 {exc.lineno} 行 {exc.msg}")
+    if "class Spider" in code:
+        return code
+    if any(rx.search(code) for rx in _DEF_RE.values()):
+        return code
+    raise ValueError("源码需包含 class Spider，或实现 home/category/detail/search/play")
 
 
 def enabled(source: dict | None) -> bool:
@@ -110,6 +142,14 @@ def _parse_worker_out(raw: bytes) -> dict:
         return {"ok": False, "error": "执行器输出无法解析"}
 
 
+def _scratch() -> Path:
+    try:
+        _SCRATCH.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return _ROOT
+    return _SCRATCH
+
+
 async def call(source: dict, method: str, *args, timeout: float = _CALL_TIMEOUT,
                extend: str = "") -> dict:
     """起一个子进程调 ``Spider.<method>``，返回 ``{"ok": bool, "data": ...}``。"""
@@ -126,7 +166,7 @@ async def call(source: dict, method: str, *args, timeout: float = _CALL_TIMEOUT,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(Path(__file__).resolve().parent.parent),
+                cwd=str(_scratch()),
             )
         except (OSError, NotImplementedError) as exc:
             return {"ok": False, "error": f"无法启动 Python 执行器：{exc}"}
@@ -278,6 +318,19 @@ def _lines_of(source: dict, row: dict) -> dict:
     # TVBox py 源的分集常是内部 ID（``第01集$152491|jsm3u8|1``），保留下来，
     # 播放前由 playerContent 换真实地址（app._drpy_play_url → pysrc.play）。
     return cms.parse_play(froms, urls, api, keep_internal=True)
+
+
+def drop_cache(sid: str) -> None:
+    """源码改过之后，该源已缓存的详情一律作废。
+
+    缓存键是 ``(源 id, 条目 id)``，源码换了但 id 不变，不清就会继续用旧源码
+    解析出来的线路。
+    """
+    sid = str(sid or "")
+    if not sid:
+        return
+    for key in [k for k in _DETAIL_CACHE if k[0] == sid]:
+        _DETAIL_CACHE.pop(key, None)
 
 
 async def detail(client, source: dict, vod_id: str) -> dict | None:

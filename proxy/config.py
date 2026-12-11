@@ -154,11 +154,14 @@ def _clean_grants(raw) -> dict:
             item["online"] = bool(value.get("online"))
         libs = value.get("libs")
         if isinstance(libs, list):
-            item["libs"] = sorted({str(x).strip()[:40] for x in libs[:64]
+            # 库 key 形如 ``src:<源 id>:<分类 id>``，分类 id 可能很长；
+            # 以前统一截到 40 字符会把 key 截坏（授权看起来保存了却不生效），
+            # 数量上限也从 64 提到 512 —— 虚拟库多的时候 64 明显不够。
+            item["libs"] = sorted({str(x).strip()[:120] for x in libs[:512]
                                    if str(x).strip()})
         sources = value.get("sources")
         if isinstance(sources, list):
-            item["sources"] = sorted({str(x).strip()[:40] for x in sources[:400]
+            item["sources"] = sorted({str(x).strip()[:64] for x in sources[:400]
                                       if str(x).strip()})
         if item:
             out[uid] = item
@@ -289,12 +292,14 @@ def save(cfg: dict) -> dict:
     raw_class_ids = clean["vlib_class_ids"]
     clean["vlib_class_ids"] = {}
     if isinstance(raw_class_ids, dict):
-        for sid, ids in list(raw_class_ids.items())[:32]:
+        # 与 vlib_sources 的 64 上限对齐：以前这里只保留前 32 个源，
+        # 勾了 33 个以上源的分类会被静默丢掉，界面上看不出原因。
+        for sid, ids in list(raw_class_ids.items())[:64]:
             sid = str(sid or "").strip()[:40]
             if not sid or sid not in known_ids or not isinstance(ids, list):
                 continue
             clean["vlib_class_ids"][sid] = [
-                str(x).strip()[:40] for x in ids[:64] if str(x).strip()][:64]
+                str(x).strip()[:120] for x in ids[:128] if str(x).strip()][:128]
     clean["vlib_split"] = ("source_category"
                            if clean["vlib_split"] == "source_category"
                            else "category")

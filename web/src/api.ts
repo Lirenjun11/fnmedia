@@ -11,6 +11,10 @@ export interface Source {
   kind?: string;
   token?: string;
   version?: string;
+  /** drpy2 单文件规则正文（kind=drpy 才有，随 bootstrap 一起下发） */
+  rule?: string;
+  /** TVBox Python 源源码（kind=py 才有） */
+  code?: string;
 }
 
 export interface ProbeResult {
@@ -275,6 +279,8 @@ export interface FetchReport {
   sources_total: number;
   enabled: number;
   url: string;
+  /** 订阅里自动导入的远程脚本源数量（默认停用） */
+  scripts?: number;
 }
 
 export interface AdPreview {
@@ -381,6 +387,10 @@ export const api = {
       budget_ms: number;
       elapsed_ms: number;
     }>('/v/api/ext/sources/probe', json('POST', { ids, keyword })),
+  /** 取单个源的规则 / 源码正文（列表接口不返回，避免几百 KB 塞进 bootstrap） */
+  sourceContent: (id: string) =>
+    request<{ kind: string; text: string }>(
+      `/v/api/ext/sources/${encodeURIComponent(id)}/content`),
   updateSource: (id: string, value: Partial<Source>) =>
     request<{ source: Source }>(`/v/api/ext/sources/${encodeURIComponent(id)}`, json('PATCH', value)),
   deleteSource: (id: string) =>

@@ -59,6 +59,15 @@ class SubscriptionTest(unittest.TestCase):
         self.assertTrue(any(i.get("adult") for i in items))
         self.assertEqual(items[0]["name"], "A")
 
+    def test_decode_tolerates_comments_and_trailing_comma(self):
+        raw = '// box.json\n// 说明行\n{"sites": [{"api": "http://a.invalid/x"},],}\n'
+        obj = subscription.decode_payload(raw)
+        self.assertEqual(obj["sites"][0]["api"], "http://a.invalid/x")
+
+    def test_decode_keeps_url_slashes(self):
+        obj = subscription.decode_payload('{"api": "https://a.invalid//p"}')
+        self.assertEqual(obj["api"], "https://a.invalid//p")
+
     def test_tvbox_sites_only_cms(self):
         payload = {"sites": [
             {"key": "a", "name": "CMS", "type": 1,
@@ -68,6 +77,38 @@ class SubscriptionTest(unittest.TestCase):
         ]}
         items, _ = subscription.normalize(payload)
         self.assertEqual(len(items), 1)
+
+    def test_script_sites_picks_py_and_drpy_rules(self):
+        payload = {"sites": [
+            {"key": "py", "name": "远程 PY", "type": 3,
+             "api": "https://example.invalid/spider.py"},
+            {"key": "dr", "name": "远程 JS", "type": 3,
+             "api": "https://cdn.invalid/lib/drpy2.min.js",
+             "ext": "https://cdn.invalid/rule/demo.js"},
+            {"key": "csp", "name": "爬虫", "type": 3, "api": "csp_XBPQ"},
+            {"key": "cms", "name": "CMS", "type": 1,
+             "api": "https://example.invalid/api.php/provide/vod"},
+        ]}
+        rows = subscription.script_sites(payload)
+        self.assertEqual(len(rows), 2)
+        kinds = {r["kind"]: r["url"] for r in rows}
+        self.assertEqual(kinds["py"], "https://example.invalid/spider.py")
+        # drpyS 只取规则（ext），不取引擎
+        self.assertEqual(kinds["drpy"], "https://cdn.invalid/rule/demo.js")
+
+    def test_script_sites_resolves_relative_paths(self):
+        payload = {"sites": [
+            {"key": "py", "name": "豆瓣", "type": 3, "api": "./py/douban.py"},
+            {"key": "js", "name": "JS", "type": 3,
+             "api": "./lib/drpy2.min.js", "ext": "./js/demo.js"},
+        ]}
+        base = "https://clun.top/box.json"
+        rows = subscription.script_sites(payload, base)
+        urls = {r["kind"]: r["url"] for r in rows}
+        self.assertEqual(urls["py"], "https://clun.top/py/douban.py")
+        self.assertEqual(urls["drpy"], "https://clun.top/js/demo.js")
+        # 没有订阅地址时，相对路径不能当成 URL 抛给下载器
+        self.assertEqual(subscription.script_sites(payload), [])
 
     def test_unwrap_cors_proxy_prefix(self):
         inner = "https://example.invalid/api.php/provide/vod"

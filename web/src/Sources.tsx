@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, type Bootstrap, type ProbeResult } from './api';
+import { api, type Bootstrap, type ProbeResult, type Source } from './api';
 import type { Notify } from './App';
 
 interface Props {
@@ -27,8 +27,10 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
   const [pyForm, setPyForm] = useState({ name: '', code: '' });
   const jsFileRef = useRef<HTMLInputElement | null>(null);
   const pyFileRef = useRef<HTMLInputElement | null>(null);
+  const [editLoading, setEditLoading] = useState(false);
   const [editing, setEditing] = useState<{
     id: string; name: string; key: string; api: string; detail: string;
+    kind: string; rule: string; code: string;
   } | null>(null);
 
   useEffect(() => {
@@ -236,13 +238,39 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
     });
   }
 
+  function openEdit(s: Source) {
+    const kind = s.kind || 'maccms';
+    setEditing({
+      id: s.id, name: s.name, key: s.key || '',
+      api: s.api, detail: s.detail || '', kind, rule: '', code: '',
+    });
+    if (kind !== 'drpy' && kind !== 'py') return;
+    // 列表接口不再带正文，编辑时单独取一次。
+    setEditLoading(true);
+    void api.sourceContent(s.id)
+      .then((res) => setEditing((cur) => (cur && cur.id === s.id
+        ? { ...cur, rule: res.kind === 'drpy' ? res.text : cur.rule,
+            code: res.kind === 'py' ? res.text : cur.code }
+        : cur)))
+      .catch((err) => notify(err instanceof Error ? err.message : '读取源内容失败', 'err'))
+      .finally(() => setEditLoading(false));
+  }
+
   async function doSaveEdit() {
     if (!editing) return;
     await run('save-edit', async () => {
-      await api.updateSource(editing.id, {
-        name: editing.name.trim(), key: editing.key.trim(),
-        api: editing.api.trim(), detail: editing.detail.trim(),
-      });
+      // 不同来源类型改的东西不一样：JS 改规则、PY 改源码，host 由后端重新推导。
+      const payload = editing.kind === 'drpy'
+        ? { name: editing.name.trim(), rule: editing.rule }
+        : editing.kind === 'py'
+          ? { name: editing.name.trim(), code: editing.code }
+          : editing.kind === 'hongguo'
+            ? { name: editing.name.trim(), api: editing.api.trim() }
+            : {
+              name: editing.name.trim(), key: editing.key.trim(),
+              api: editing.api.trim(), detail: editing.detail.trim(),
+            };
+      await api.updateSource(editing.id, payload);
       setEditing(null);
       notify('视频源已更新', 'ok');
       await refresh();
@@ -269,9 +297,23 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
       </div>
 
       <section className="card">
-        <div className="toolbar">
-          <h4 className="card-title" style={{ margin: 0 }}>视频源列表</h4>
-          <span className="small">已选择 {selected.size} 个视频源</span>
+        <div className="src-toolbar">
+          <div className="src-toolbar-left">
+            <h4 className="card-title" style={{ margin: 0 }}>视频源列表</h4>
+            {boot.sources.length > 0 && (
+              <label className="src-select-all">
+                <input
+                  className="check" type="checkbox"
+                  checked={selected.size === boot.sources.length && selected.size > 0}
+                  onChange={toggleAll}
+                />
+                全选
+              </label>
+            )}
+            <span className="small">
+              {selected.size ? `已选择 ${selected.size} / ${boot.sources.length}` : `共 ${boot.sources.length} 个`}
+            </span>
+          </div>
         </div>
         <div className="toolbar-actions">
           {selected.size > 0 && (
@@ -476,7 +518,8 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
         {showPy && (
           <div className="stack probe-box mt">
             <p className="card-sub">
-              粘贴或上传 TVBox Python 源（<code>class Spider</code> 的 .py）全文，
+              粘贴或上传 Python 源全文：TVBox 的 <code>class Spider</code>，
+              或简写的 <code>home(ctx)</code> / <code>category(...)</code> / <code>detail(...)</code> 风格，
               方法返回 JSON 字符串即可。源码存进本机配置，调用时在独立子进程
               里执行（超时直接终止），不会跑在服务进程内；分类 / 搜索 / 详情 /
               播放与其它片源一致，也参与账号授权和虚拟库映射。
@@ -542,11 +585,21 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
 
         {editing && (
           <div className="modal-overlay" onClick={() => setEditing(null)}>
-            <div className="modal" onClick={(e) => e.stopPropagation()}>
-              <div className="modal-title">编辑视频源</div>
+            <div className={`modal ${editing.kind === 'drpy' || editing.kind === 'py' ? 'wide' : ''}`}
+                 onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">
+                编辑{editing.kind === 'drpy' ? ' JS 源'
+                  : editing.kind === 'py' ? ' Python 源'
+                    : editing.kind === 'hongguo' ? '红果服务' : '视频源'}
+              </div>
               <p className="card-sub">
-                改完保存即时生效。仅改名称/KEY/DETAIL 时不影响已授权关系；
-                API 地址可改，但该源的 ID 不会随之变化。
+                {editing.kind === 'drpy'
+                  ? '保存后按新规则重新解析站点地址并立即生效；该源的 ID 不变，已授权的账号与虚拟库映射不受影响。'
+                  : editing.kind === 'py'
+                    ? '保存后按新源码重新推导站点地址并立即生效；该源的 ID 不变，已授权的账号与虚拟库映射不受影响。'
+                    : editing.kind === 'hongguo'
+                      ? '改完保存即时生效；该源的 ID 不会随之变化。'
+                      : '改完保存即时生效。仅改名称/KEY/DETAIL 时不影响已授权关系；API 地址可改，但该源的 ID 不会随之变化。'}
               </p>
               <div className="stack">
                 <div>
@@ -554,26 +607,78 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                   <input type="text" value={editing.name}
                          onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
                 </div>
-                <div>
-                  <label className="field">KEY</label>
-                  <input type="text" value={editing.key}
-                         onChange={(e) => setEditing({ ...editing, key: e.target.value })} />
-                </div>
-                <div>
-                  <label className="field">API 地址</label>
-                  <input type="text" value={editing.api}
-                         onChange={(e) => setEditing({ ...editing, api: e.target.value })} />
-                </div>
-                <div>
-                  <label className="field">DETAIL 地址（可选）</label>
-                  <input type="text" value={editing.detail}
-                         onChange={(e) => setEditing({ ...editing, detail: e.target.value })} />
-                </div>
+
+                {editing.kind === 'drpy' && (
+                  <div>
+                    <label className="field">规则内容（var rule = &#123;...&#125;）</label>
+                    <textarea
+                      className="code-editor" rows={14} spellCheck={false}
+                      value={editing.rule} disabled={editLoading}
+                      placeholder={editLoading ? '正在读取规则…' : "var rule = { title: '', host: 'https://...', ... }"}
+                      onChange={(e) => setEditing({ ...editing, rule: e.target.value })}
+                    />
+                    <p className="hint">
+                      {editing.rule.trim()
+                        ? `${editing.rule.length.toLocaleString()} 字符 · 单文件上限 400 KB`
+                        : '规则不能为空'}
+                    </p>
+                  </div>
+                )}
+
+                {editing.kind === 'py' && (
+                  <div>
+                    <label className="field">源码内容（class Spider）</label>
+                    <textarea
+                      className="code-editor" rows={14} spellCheck={false}
+                      value={editing.code} disabled={editLoading}
+                      placeholder={editLoading ? '正在读取源码…' : "class Spider(object): ... 或 home(ctx) / category(...) 简写风格"}
+                      onChange={(e) => setEditing({ ...editing, code: e.target.value })}
+                    />
+                    <p className="hint">
+                      {editing.code.trim()
+                        ? `${editing.code.length.toLocaleString()} 字符 · 单文件上限 400 KB`
+                        : '源码不能为空'}
+                    </p>
+                  </div>
+                )}
+
+                {editing.kind === 'hongguo' && (
+                  <div>
+                    <label className="field">服务地址</label>
+                    <input type="text" value={editing.api}
+                           onChange={(e) => setEditing({ ...editing, api: e.target.value })} />
+                    <p className="hint">hongguo-web 的部署地址，例如 http://192.168.1.9:8787</p>
+                  </div>
+                )}
+
+                {(editing.kind === 'maccms' || !editing.kind) && (
+                  <>
+                    <div>
+                      <label className="field">KEY</label>
+                      <input type="text" value={editing.key}
+                             onChange={(e) => setEditing({ ...editing, key: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="field">API 地址</label>
+                      <input type="text" value={editing.api}
+                             onChange={(e) => setEditing({ ...editing, api: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="field">DETAIL 地址（可选）</label>
+                      <input type="text" value={editing.detail}
+                             onChange={(e) => setEditing({ ...editing, detail: e.target.value })} />
+                    </div>
+                  </>
+                )}
               </div>
               <div className="modal-actions">
+                <span className="small mono">{editing.id}</span>
                 <button className="btn ghost" onClick={() => setEditing(null)}>取消</button>
                 <button className="btn primary"
-                        disabled={busy === 'save-edit' || !editing.api.trim()}
+                        disabled={busy === 'save-edit' || editLoading || (
+                          editing.kind === 'drpy' ? !editing.rule.trim()
+                            : editing.kind === 'py' ? !editing.code.trim()
+                              : !editing.api.trim())}
                         onClick={() => void doSaveEdit()}>
                   {busy === 'save-edit' ? '保存中…' : '保存'}
                 </button>
@@ -589,89 +694,79 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
             <p>前往「订阅配置」拉取一份配置，或点击上方「添加视频源」手动添加。</p>
           </div>
         ) : (
-          <div className="table-wrap stack-table mt">
-            <table>
-              <thead>
-                <tr>
-                  <th style={{ width: 38 }}>
-                    <input className="check" type="checkbox"
-                           checked={selected.size === boot.sources.length && selected.size > 0}
-                           onChange={toggleAll} />
-                  </th>
-                  <th>名称</th>
-                  <th>KEY</th>
-                  <th>API 地址</th>
-                  <th>DETAIL 地址</th>
-                  <th>状态</th>
-                  <th>有效性</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {boot.sources.map((s) => {
-                  const result = probe[s.id];
-                  return (
-                    <tr key={s.id}>
-                      <td>
-                        <input className="check" type="checkbox"
-                               checked={selected.has(s.id)}
-                               onChange={() => toggleSelect(s.id)} />
-                      </td>
-                      <td data-label="名称">
-                        {s.name}
-                        {s.kind === 'hongguo' && (
-                          <span className="badge" style={{ marginLeft: 6 }}
-                                title={s.version ? `hongguo-web v${s.version}` : '自托管红果服务'}>
-                            红果
-                          </span>
-                        )}
-                        {s.kind === 'drpy' && (
-                          <span className="badge" style={{ marginLeft: 6 }}
-                                title="drpy2 单文件 JS 源">
-                            JS
-                          </span>
-                        )}
-                        {s.kind === 'py' && (
-                          <span className="badge" style={{ marginLeft: 6 }}
-                                title="TVBox Python 源（class Spider）">
-                            PY
-                          </span>
-                        )}
-                      </td>
-                      <td className="api" data-label="KEY">{s.key || '—'}</td>
-                      <td className="api" data-label="API 地址" title={s.api}>{s.api}</td>
-                      <td className="api" data-label="DETAIL 地址" title={s.detail || ''}>{s.detail || '—'}</td>
-                      <td data-label="状态">
-                        <span className={`badge ${s.enabled ? 'ok' : 'warn'}`}>
-                          {s.enabled ? '启用中' : '已禁用'}
-                        </span>
-                      </td>
-                      <td data-label="有效性">
-                        {!result ? <span className="small">未检测</span>
-                          : result.ok
-                            ? <span className="badge ok">{result.count} 条 · {result.elapsed_ms ?? 0}ms</span>
-                            : <span className="badge danger">不可用</span>}
-                      </td>
-                      <td data-label="操作">
-                        <div className="row">
-                          <button className="btn sm ghost"
-                                  onClick={() => setEditing({
-                                    id: s.id, name: s.name, key: s.key || '',
-                                    api: s.api, detail: s.detail || '',
-                                  })}>编辑</button>
-                          <button className="btn sm" disabled={busy === `toggle-${s.id}`}
-                                  onClick={() => void toggleOne(s.id, !s.enabled)}>
-                            {s.enabled ? '禁用' : '启用'}
-                          </button>
-                          <button className="btn sm danger"
-                                  onClick={() => void removeOne(s.id, s.name)}>删除</button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="src-grid mt">
+            {boot.sources.map((s) => {
+              const result = probe[s.id];
+              const kind = s.kind === 'hongguo' ? '红果'
+                : s.kind === 'drpy' ? 'JS'
+                  : s.kind === 'py' ? 'PY' : 'CMS';
+              const kindTip = s.kind === 'hongguo'
+                ? (s.version ? `hongguo-web v${s.version}` : '自托管红果服务')
+                : s.kind === 'drpy' ? 'drpy2 单文件 JS 源'
+                  : s.kind === 'py' ? 'TVBox Python 源（class Spider）' : '苹果 CMS 采集接口';
+              const picked = selected.has(s.id);
+              return (
+                <article
+                  key={s.id}
+                  className="src-card"
+                  data-off={s.enabled ? 'false' : 'true'}
+                  data-selected={picked ? 'true' : 'false'}
+                >
+                  <header className="src-card-head">
+                    <input
+                      className="check" type="checkbox" checked={picked}
+                      aria-label={`选择 ${s.name}`}
+                      onChange={() => toggleSelect(s.id)}
+                    />
+                    <div className="src-card-title">
+                      <span className="src-card-name" title={s.name}>{s.name}</span>
+                      <span className="src-kind" title={kindTip}>{kind}</span>
+                    </div>
+                    <span className={`badge ${s.enabled ? 'ok' : 'warn'}`}>
+                      {s.enabled ? '启用中' : '已禁用'}
+                    </span>
+                  </header>
+
+                  <div className="src-card-body">
+                    <div className="src-line">
+                      <span className="src-line-k">API</span>
+                      <code title={s.api}>{s.api}</code>
+                    </div>
+                    {s.detail && (
+                      <div className="src-line">
+                        <span className="src-line-k">DETAIL</span>
+                        <code title={s.detail}>{s.detail}</code>
+                      </div>
+                    )}
+                    {s.key && (
+                      <div className="src-line">
+                        <span className="src-line-k">KEY</span>
+                        <code>{s.key}</code>
+                      </div>
+                    )}
+                  </div>
+
+                  <footer className="src-card-foot">
+                    <span className="src-valid">
+                      {!result ? <span className="small">有效性未检测</span>
+                        : result.ok
+                          ? <span className="badge ok">{result.count} 条 · {result.elapsed_ms ?? 0}ms</span>
+                          : <span className="badge danger">不可用</span>}
+                    </span>
+                    <div className="src-actions">
+                      <button className="btn sm ghost"
+                              onClick={() => openEdit(s)}>编辑</button>
+                      <button className="btn sm" disabled={busy === `toggle-${s.id}`}
+                              onClick={() => void toggleOne(s.id, !s.enabled)}>
+                        {s.enabled ? '禁用' : '启用'}
+                      </button>
+                      <button className="btn sm danger"
+                              onClick={() => void removeOne(s.id, s.name)}>删除</button>
+                    </div>
+                  </footer>
+                </article>
+              );
+            })}
           </div>
         )}
       </section>

@@ -89,6 +89,75 @@ def _acl_summary() -> dict:
     }
 
 
+async def _import_subscription_scripts(obj, base: str = "",
+                                        known_urls: set[str] | None = None
+                                        ) -> tuple[list[dict], int]:
+    """把订阅里的远程脚本源（type=3 的 .py / drpy 规则）下载下来导入。
+
+    默认**停用**：脚本是第三方代码，订阅作者换了内容我们也不知道，
+    让用户在「片源配置」里确认来源后自己启用。返回 (源列表, 失败数)。
+
+    已导入过的（按 ``script_url`` 记）直接跳过，所以重复拉取会渐进补齐
+    剩下的脚本，而不是每次都在前 30 个上打转。
+    """
+    known = {str(u).lower() for u in (known_urls or set())}
+    all_cands = subscription.script_sites(obj, base)
+    cands = [c for c in all_cands if c["url"].lower() not in known][:30]
+    if not cands:
+        return [], 0
+    sem = asyncio.Semaphore(4)
+    failed = 0
+
+    async def one(cand: dict) -> dict | None:
+        nonlocal failed
+        async with sem:
+            try:
+                text = await subscription.fetch(cand["url"], timeout=6.0,
+                                                max_bytes=800 * 1024)
+            except Exception as exc:  # noqa: BLE001 - 单个脚本失败不影响整份订阅
+                failed += 1
+                runtime.log(f"subscription script failed: {cand['url']} {exc}")
+                return None
+        if cand["kind"] == "py":
+            try:
+                pysrc.validate_code(text)
+            except ValueError as exc:
+                failed += 1
+                runtime.log(f"subscription py rejected: {cand['url']} {exc}")
+                return None
+            sid = pysrc.new_id(text)
+            host = pysrc.extract_host(text)
+            return {
+                "id": sid, "name": cand["name"][:60],
+                "api": host or cand["url"], "detail": host,
+                "kind": pysrc.KIND, "code": text,
+                "script_url": cand["url"],
+                "from": "subscription", "enabled": False,
+            }
+        try:
+            rule = drpy.parse_rule(text)
+        except drpy.JsRuleError as exc:
+            failed += 1
+            runtime.log(f"subscription js rejected: {cand['url']} {exc}")
+            return None
+        host = drpy._host(rule, {})
+        return {
+            "id": drpy.new_id(host, str(rule.get("title") or "")),
+            "name": str(rule.get("title") or cand["name"])[:60],
+            "api": host or cand["url"], "kind": drpy.KIND, "rule": text,
+            "script_url": cand["url"],
+            "from": "subscription", "enabled": False,
+        }
+
+    rows = await asyncio.gather(*(one(c) for c in cands))
+    out, seen = [], set()
+    for row in rows:
+        if not row or row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        out.append(row)
+    return out, failed
+
 async def fetch_and_apply(url: str | None = None,
                           text: str | None = None) -> dict:
     cfg = config.get()
@@ -102,6 +171,13 @@ async def fetch_and_apply(url: str | None = None,
     for item in items:
         item["enabled"] = not item.get("adult")
         item["from"] = "subscription"
+    known = {s.get("script_url") for s in cfg.get("sources", []) if s.get("script_url")}
+    scripts, script_failed = await _import_subscription_scripts(obj, source_url, known)
+    if scripts:
+        items.extend(scripts)
+        report["scripts"] = len(scripts)
+    if script_failed:
+        report["skipped_reasons"]["远程脚本下载或校验失败"] = script_failed
     manual = [dict(s) for s in cfg.get("sources", [])
               if s.get("from") == "manual"]
     merged, stats = subscription.merge_all(items, manual)
@@ -127,7 +203,9 @@ async def update_check(request: Request):
 @router.get("/bootstrap")
 async def bootstrap(request: Request):
     cfg = _public_config()
-    sources = config.all_sources()
+    # 规则 / 源码正文可达数百 KB，列表里只给元数据；编辑时再按 id 单独取。
+    sources = [{k: v for k, v in s.items() if k not in ("rule", "code")}
+               for s in config.all_sources()]
     enabled = [s for s in sources if s.get("enabled")]
     return ok({
         "version": _version(),
@@ -309,12 +387,10 @@ async def add_py_source(request: Request):
     guard(request)
     body = await body_json(request)
     code = str(body.get("code") or body.get("py") or "")
-    if not code.strip():
-        return fail("请粘贴 .py 源内容（class Spider）")
-    if len(code) > 400_000:
-        return fail("源文件过大（上限 400 KB）")
-    if "class Spider" not in code:
-        return fail("源码里没有 class Spider，不是 TVBox Python 源")
+    try:
+        pysrc.validate_code(code)
+    except ValueError as exc:
+        return fail(str(exc))
     sid = pysrc.new_id(code)
     host = pysrc.extract_host(code)
     candidate = {
@@ -368,21 +444,74 @@ async def add_source(request: Request):
     return ok({"source": item})
 
 
+@router.get("/sources/{sid}/content")
+async def source_content(sid: str, request: Request):
+    """取单个源的正文：drpy 的规则或 py 的源码（列表接口不返回它们）。"""
+    guard(request)
+    src = next((s for s in config.all_sources() if s.get("id") == sid), None)
+    if not src:
+        return fail("源不存在", 404)
+    kind = str(src.get("kind") or "maccms")
+    text = ""
+    if kind == drpy.KIND:
+        text = str(src.get("rule") or "")
+    elif kind == pysrc.KIND:
+        text = str(src.get("code") or "")
+    return ok({"kind": kind, "text": text})
+
+
 @router.patch("/sources/{sid}")
 async def update_source(sid: str, request: Request):
     guard(request)
     body = await body_json(request)
     cfg = config.get()
     for item in cfg["sources"]:
-        if item.get("id") == sid:
-            for key in ("name", "api", "key", "detail"):
-                if key in body:
-                    item[key] = subscription.unwrap_proxy(str(body[key]).strip()) \
-                        if key == "api" else str(body[key]).strip()[:200]
-            if "enabled" in body:
-                item["enabled"] = bool(body["enabled"])
-            config.save(cfg)
-            return ok({"source": item})
+        if item.get("id") != sid:
+            continue
+        kind = str(item.get("kind") or "")
+        for key in ("name", "key"):
+            if key in body:
+                item[key] = str(body[key]).strip()[:200]
+        # drpy / py 源的 api 是从规则或源码里推出来的（展示 + 相对图片补全用），
+        # 不接受手工覆盖，否则卡片上会显示一个和真实站点无关的地址。
+        if kind not in (drpy.KIND, pysrc.KIND):
+            if "api" in body:
+                item["api"] = subscription.unwrap_proxy(str(body["api"]).strip())
+            if "detail" in body:
+                item["detail"] = str(body["detail"]).strip()[:200]
+        if kind == drpy.KIND and "rule" in body:
+            rule_text = str(body.get("rule") or "").strip()
+            if not rule_text:
+                return fail("规则内容不能为空")
+            if len(rule_text) > 400_000:
+                return fail("规则超过 400 KB")
+            try:
+                rule = drpy.parse_rule(rule_text)
+            except drpy.JsRuleError as exc:
+                return fail(f"规则解析失败：{exc}")
+            item["rule"] = rule_text
+            host = drpy._host(rule, {})
+            if host:
+                item["api"] = host
+            if not str(item.get("name") or "").strip():
+                item["name"] = str(rule.get("title") or "")[:60]
+        elif kind == pysrc.KIND and "code" in body:
+            code = str(body.get("code") or "")
+            try:
+                pysrc.validate_code(code)
+            except ValueError as exc:
+                return fail(str(exc))
+            item["code"] = code
+            host = pysrc.extract_host(code)
+            if host:
+                item["api"] = host
+            # 旧源码解析出来的详情线路不能再复用
+            pysrc.drop_cache(sid)
+        if "enabled" in body:
+            item["enabled"] = bool(body["enabled"])
+        config.save(cfg)
+        # 规则 / 源码正文不回传（几百 KB），前端保存后走 refresh 拿列表。
+        return ok({"source": {k: v for k, v in item.items() if k not in ("rule", "code")}})
     return fail("源不存在", 404)
 
 
