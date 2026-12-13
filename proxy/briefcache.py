@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -25,6 +26,8 @@ _FILE = config.STATE_DIR / "browse_titles.json"
 _MAX = 800               # 单条 brief 带线路地址，控制在 1~2 MB 量级
 _TTL = 7 * 86400.0       # 超过一周的浏览记录不再恢复
 _WRITE_THROTTLE = 20.0
+# 分集级 guid 反查要按条目重算 md5，给个总量上限，脏请求不至于扫太久。
+_FIND_EPISODE_BUDGET = 60000
 
 _LOCK = threading.RLock()
 _items: dict[str, dict] = {}      # guid -> {"ts": float, "brief": dict}
@@ -133,6 +136,59 @@ def ensure(store, guid: str) -> bool:
             return False
     store.put_brief(dict(brief))
     return True
+
+
+def get(guid: str) -> dict | None:
+    """按条目 guid 取回缓存的 brief 副本（只有元数据，没有分集地址）。"""
+    with _LOCK:
+        _load()
+        rec = _items.get(str(guid or ""))
+        if not isinstance(rec, dict):
+            return None
+        brief = rec.get("brief")
+        return copy.deepcopy(brief) if isinstance(brief, dict) else None
+
+
+def find(value: str) -> str | None:
+    """把客户端传来的任意 guid 反查回条目 guid（只在缓存内匹配）。
+
+    条目 guid 直接命中；media/video/season/分集 guid 都是 md5 派生值，只能
+    按条目重算比对。按写入顺序倒序扫（最近搜索/浏览的优先），分集比对有
+    总量上限：命中路径基本都在前几条。
+    """
+    from fake import (ep_media_guid, ep_video_guid, episode_guid, media_guid,
+                      season_guid, video_guid)
+
+    key = str(value or "")
+    if not key:
+        return None
+    with _LOCK:
+        _load()
+        if key in _items:
+            return key
+        rows = [(guid, dict((rec or {}).get("brief") or {}))
+                for guid, rec in _items.items()]
+    for guid, _ in reversed(rows):
+        if key in (media_guid(guid), video_guid(guid), season_guid(guid)):
+            return guid
+    budget = _FIND_EPISODE_BUDGET
+    for guid, brief in reversed(rows):
+        if not brief.get("is_tv"):
+            continue
+        try:
+            # 红果等源的搜索卡片还没有集数（episodes=0），但客户端会拿第 1 集
+            # 的 guid 来起播，所以按未知集数处理时至少要扫第 0 集。
+            total = min(max(int(brief.get("episodes") or 0), 1), 500)
+        except (TypeError, ValueError):
+            continue
+        for idx in range(total):
+            if budget <= 0:
+                return None
+            budget -= 3
+            eg = episode_guid(guid, idx)
+            if key in (eg, ep_media_guid(eg), ep_video_guid(eg)):
+                return guid
+    return None
 
 
 def restore(store) -> int:

@@ -569,5 +569,73 @@ class HongguoIntegrationTest(unittest.TestCase):
         hongguo.reset_quality_cache()
 
 
+class HongguoCodecMemoryTest(unittest.TestCase):
+    """记住需要 compat 档的分集编码（VVC/AV1 播放器解不了）。"""
+
+    def tearDown(self):
+        hongguo._CODECS.clear()
+
+    def test_vvc_episode_marked_for_compat(self):
+        url = "http://hg.invalid/api/stream/ep7?q=auto"
+        hook = hongguo.codec_hook(url)
+        hook({"x-stream-codec": "vvc"})
+        self.assertTrue(hongguo.needs_compat(url))
+        # 只记住这一集，别的分集不受影响。
+        self.assertFalse(hongguo.needs_compat(
+            "http://hg.invalid/api/stream/ep8?q=auto"))
+
+    def test_hevc_episode_keeps_original_quality(self):
+        url = "http://hg.invalid/api/stream/ep1?q=auto"
+        hongguo.codec_hook(url)({"x-stream-codec": "hevc"})
+        self.assertFalse(hongguo.needs_compat(url))
+
+    def test_unplayable_codec_expires_quickly(self):
+        """VVC 只信 10 分钟：上游补了 HEVC 档就要马上回到直连。"""
+        url = "http://hg.invalid/api/stream/ep7?q=auto"
+        hongguo.remember_codec(url, "vvc")
+        base = hongguo._now()
+        with patch.object(hongguo, "_now", return_value=base + 601):
+            self.assertEqual(hongguo.recall_codec(url), "")
+            self.assertFalse(hongguo.needs_compat(url))
+
+    def test_hevc_codec_trusted_longer(self):
+        url = "http://hg.invalid/api/stream/ep1?q=auto"
+        hongguo.remember_codec(url, "hevc")
+        base = hongguo._now()
+        with patch.object(hongguo, "_now", return_value=base + 3601):
+            self.assertEqual(hongguo.recall_codec(url), "hevc")
+
+
+class HongguoPlayUrlTest(unittest.IsolatedAsyncioTestCase):
+    """按真实编码选档：VVC 只换官方 H.264 兼容档，不触发服务端转码。"""
+
+    SOURCE = {"id": "hg_1", "kind": "hongguo", "api": "http://hg.invalid"}
+
+    async def test_codec_of_reads_top_tier(self):
+        client = FakeClient({"/api/play": {
+            "type": "native",
+            "url": "/api/tc/770/1080p/index.m3u8",
+            "quality": {"options": [
+                {"key": "auto", "codec": "vvc"}, {"key": "compat",
+                                                  "codec": "h264"}]},
+        }})
+        self.assertEqual(await hongguo.codec_of(client, self.SOURCE, "770"),
+                         "vvc")
+
+    async def test_compat_url_is_direct_stream(self):
+        url = hongguo.compat_play_url(self.SOURCE, "770")
+        self.assertIn("/api/stream/770", url)
+        self.assertIn("q=compat", url)
+        # 兼容档是源站现成的 H.264 直链，不是 /api/tc 转码清单。
+        self.assertNotIn("/api/tc/", url)
+
+    def test_is_compat_url(self):
+        self.assertTrue(hongguo.is_compat_url(
+            "http://hg.invalid/api/stream/770?q=compat&at=x"))
+        self.assertFalse(hongguo.is_compat_url(
+            "http://hg.invalid/api/stream/770?q=auto"))
+        self.assertFalse(hongguo.is_compat_url("https://cdn.invalid/a.m3u8"))
+
+
 if __name__ == "__main__":
     unittest.main()

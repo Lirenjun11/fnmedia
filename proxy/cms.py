@@ -660,6 +660,17 @@ def clear_cache() -> int:
     return n
 
 
+def _episode_peak(brief: dict) -> int:
+    """条目里最长一条线路的分集数（用于判断两个 brief 谁更完整）。"""
+    lines = (brief or {}).get("lines") or {}
+    peak = max((len(eps) for eps in lines.values() if isinstance(eps, list)),
+               default=0)
+    try:
+        return max(peak, int((brief or {}).get("episodes") or 0))
+    except (TypeError, ValueError):
+        return peak
+
+
 class TitleStore:
 
     def __init__(self, max_items: int = 2000, ttl: float = 86400.0):
@@ -742,6 +753,12 @@ class TitleStore:
         old_names = set(old.get("line_names") or [])
         new_names = set(brief.get("line_names") or [])
         if old_names and new_names and new_names <= old_names:
+            # 同名线路下分集更多是「补全」而不是降级：红果等源的详情接口
+            # 偶尔只回前几集（上游抖动/试看），这份短分集表一旦进 store，
+            # 后面补回来的完整分集就会被这里当降级挡掉，表现正是
+            # 「只能播放前面几集」。分集数变多时一律放行。
+            if _episode_peak(brief) > _episode_peak(old):
+                return brief
             # 线路没变多，但这次搜索可能挂上了新的「待补来源」（比如上一轮
             # Python 源被超时掐掉、这一轮补回来了）。只比线路名会把这份
             # deferred 一起丢掉，那张卡就永远补不上这个来源了。
@@ -779,6 +796,14 @@ class TitleStore:
             self._rich[guid] = None
             # touch() 用 last=False 把最近使用的放前面，末尾才是最久未用。
             self._rich.move_to_end(guid, last=False)
+        elif brief.get("is_tv"):
+            # 还没补到分集的剧集（红果等源要先查详情才有线路）：至少把第 1 集
+            # 的反查表建出来。客户端经常先按标题起播、再拿第 1 集 guid 起播，
+            # 查不到条目就只能透传官方报「视频文件不存在」。
+            eg = episode_guid(guid, 0)
+            self._episode[eg] = (guid, 0)
+            self._media[ep_media_guid(eg)] = (guid, 0)
+            self._media[ep_video_guid(eg)] = (guid, 0)
         return brief
 
     def remember(self, titles: list[OnlineTitle]) -> list[dict]:

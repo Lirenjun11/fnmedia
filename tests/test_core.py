@@ -245,6 +245,25 @@ class FakeTest(unittest.TestCase):
         self.assertEqual(store.count(), 1)
 
 
+    def test_store_upgrades_short_episode_list(self):
+        """同名线路下分集变多是补全：短分集表不能一直挡着完整分集。
+
+        红果等源的详情接口偶尔只回前几集，这份 4 集 brief 一旦进 store，
+        ACL 的「不降级」保护会把后面 80 集的完整详情挡掉，表现就是
+        「只能播放前面几集」。
+        """
+        store = cms.TitleStore()
+        guid = "g-short"
+        short = {"guid": guid, "provider": "s_1", "is_tv": True,
+                 "line_names": ["hg"], "episodes": 4,
+                 "lines": {"hg": [{"url": "u"}] * 4}}
+        store._items[guid] = short
+        full = dict(short, episodes=80, lines={"hg": [{"url": "u"}] * 80})
+        self.assertIs(store._keep_richer(guid, full, True), full)
+        # 更短的分集表仍然按降级处理，不能覆盖完整数据。
+        shorter = dict(short, episodes=2, lines={"hg": [{"url": "u"}] * 2})
+        self.assertIs(store._keep_richer(guid, shorter, True), short)
+
     def test_stream_list_with_playlist_meta(self):
         meta = {"width": 1920, "height": 1080, "bandwidth": 8000000,
                 "variant_count": 3, "duration": 96.0, "has_endlist": True}

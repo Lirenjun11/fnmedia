@@ -437,6 +437,117 @@ def quality_hook(url: str):
     return hook
 
 
+# --------------------------------------------------------------- 编码记忆
+# 红果部分分集只有 VVC/H.266 编码（auto/1080p/360p 全是 vvc），iOS/浏览器都
+# 解不了，只能取 ``q=compat``（服务端转 H.264 360P）。记住每一集需要的档位：
+#   - 下次直接取 compat，少打一次上游（上游限流很紧，一次播放两次请求很
+#     容易被 429/冷却）；
+#   - ``stream/list`` 也能按真实档位回填，不再显示 1080p。
+_CODECS: dict[tuple[str, str, str], tuple[float, str]] = {}
+_CODEC_TTL = 6 * 3600.0
+# 解不了的编码只信 10 分钟：红果补上 HEVC 档后（官方 SDK 通道恢复）要立刻回到
+# 直连，否则一次 VVC 命中会把这一集钉死在 compat 兼容档上大半天。
+_CODEC_TTL_BAD = 600.0
+UNPLAYABLE_CODECS = ("vvc", "av1")
+
+
+def _codec_ttl(label: str) -> float:
+    return _CODEC_TTL_BAD if label in UNPLAYABLE_CODECS else _CODEC_TTL
+
+
+def remember_codec(url: str, codec: str) -> None:
+    """记录某分集真实编码（含被跳过的 vvc），供下次直接选档。"""
+    parts = _deploy_parts(url)
+    label = str(codec or "").strip().lower()
+    if not parts or not label:
+        return
+    _CODECS[parts] = (_now(), label)
+
+
+def needs_compat(url: str) -> bool:
+    """这一集是否已知只能走 compat（VVC/AV1，播放器解不了）。"""
+    parts = _deploy_parts(url)
+    if not parts:
+        return False
+    hit = _CODECS.get(parts)
+    if not hit:
+        return False
+    if _now() - hit[0] > _codec_ttl(hit[1]):
+        _CODECS.pop(parts, None)
+        return False
+    return hit[1] in UNPLAYABLE_CODECS
+
+
+def codec_hook(url: str):
+    """给 ``hls.proxy_media`` 的跳档回调：记住这个分集是解不了的编码。"""
+    if not _deploy_parts(url):
+        return None
+
+    def hook(headers) -> None:
+        try:
+            lower = {str(k).lower(): v for k, v in dict(headers or {}).items()}
+        except (TypeError, ValueError):
+            return
+        remember_codec(url, str(lower.get("x-stream-codec") or ""))
+
+    return hook
+
+
+def episode_of(url: str) -> str:
+    """``/api/stream/<id>`` → 分集 id。"""
+    parts = _deploy_parts(url)
+    return parts[2] if parts else ""
+
+
+async def codec_of(client: httpx.AsyncClient, source: dict,
+                   ep_id: str) -> str:
+    """查询这一集的实际编码（hevc/vvc/av1…）。失败返回空串。
+
+    hongguo-web 的 ``/api/play`` 才知道每集的真实档位；用它判断能不能直连，
+    避免把 VVC 这种播放器解不了的流交给播放器（iOS 报 HTTP ERROR）。
+    """
+    ep = str(ep_id or "").strip()
+    if not ep:
+        return ""
+    data = await _get(client, source, "/api/play", {"id": ep}, timeout=10.0)
+    if not isinstance(data, dict):
+        return ""
+    options = ((data.get("quality") or {}).get("options") or [])
+    for row in options:
+        if isinstance(row, dict) and str(row.get("key") or "") == "auto":
+            return str(row.get("codec") or "").strip().lower()
+    if options and isinstance(options[0], dict):
+        return str(options[0].get("codec") or "").strip().lower()
+    return ""
+
+
+def compat_play_url(source: dict, ep_id: str) -> str:
+    """官方 H.264 兼容档（360P）直链：不占服务端 CPU（不是转码产物）。"""
+    return stream_url(source, ep_id, "compat")
+
+
+def is_compat_url(url: str) -> bool:
+    """是不是 ``q=compat`` 兼容档地址（旧版本为 VVC 分集改写留下来的）。"""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if STREAM_MARK not in parts.path:
+        return False
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+    return str((query.get("q") or [""])[0]).strip().lower() == "compat"
+
+
+def recall_codec(url: str) -> str:
+    """取已记住的分集编码；没记过/已过期返回空串。"""
+    parts = _deploy_parts(url)
+    if not parts:
+        return ""
+    hit = _CODECS.get(parts)
+    if not hit:
+        return ""
+    if _now() - hit[0] > _codec_ttl(hit[1]):
+        _CODECS.pop(parts, None)
+        return ""
+    return hit[1]
+
 
 def lines_of(source: dict, detail: dict) -> tuple[dict, bool]:
     """详情接口 → ``{线路名: [Episode]}``，返回 (lines, 是否原生线路)。"""

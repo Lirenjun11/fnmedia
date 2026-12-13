@@ -991,5 +991,119 @@ class HlsTest(unittest.TestCase):
         self.assertIn("&start=90", out)
 
 
+class HongguoPlayUrlSwitchTest(unittest.IsolatedAsyncioTestCase):
+    """VVC 只在本次播放换 compat（不改写 brief）；恢复 HEVC 后自动换回 auto。"""
+
+    SOURCE = {"id": "hg_1", "kind": "hongguo", "api": "http://hg.invalid"}
+
+    def setUp(self):
+        appmod.hongguo._CODECS.clear()
+
+    def tearDown(self):
+        appmod.hongguo._CODECS.clear()
+
+    def _request(self, codec, stored):
+        from types import SimpleNamespace
+
+        def handler(request):
+            return httpx.Response(200, json={"quality": {"options": [
+                {"key": "auto", "codec": codec}]}})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        state = SimpleNamespace(
+            src=client,
+            store=SimpleNamespace(put_brief=lambda brief: stored.append(brief)))
+        return SimpleNamespace(app=SimpleNamespace(state=state))
+
+    def _brief(self, url):
+        return {"provider": "hg_1", "line_names": ["红果"],
+                "lines": {"红果": [{"url": url, "name": "第 7 集"}]}}
+
+    async def test_vvc_switches_to_compat_without_rewrite(self):
+        url = "https://hg.invalid/api/stream/ep7?q=auto"
+        brief, stored = self._brief(url), []
+        request = self._request("vvc", stored)
+        with patch.object(appmod.hongguo, "find_source",
+                          return_value=self.SOURCE):
+            got = await appmod._hg_play_url(request, brief, 0, 0, url)
+        self.assertIn("q=compat", got)
+        # 不改写 brief：上游补了 HEVC 档后，这一集下次还能回到直连。
+        self.assertEqual(stored, [])
+        self.assertEqual(brief["lines"]["红果"][0]["url"], url)
+
+    async def test_hevc_restores_polluted_compat_url(self):
+        compat = "https://hg.invalid/api/stream/ep7?q=compat"
+        brief, stored = self._brief(compat), []
+        request = self._request("hevc", stored)
+        with patch.object(appmod.hongguo, "find_source",
+                          return_value=self.SOURCE):
+            got = await appmod._hg_play_url(request, brief, 0, 0, compat)
+        self.assertIn("q=auto", got)
+        self.assertEqual(len(stored), 1)
+        self.assertIn("q=auto", brief["lines"]["红果"][0]["url"])
+
+
+class MediaCodecSkipTest(unittest.IsolatedAsyncioTestCase):
+    """红果部分分集是 VVC/H.266：命中要自动换 H.264 的 compat 档。"""
+
+    async def test_vvc_stream_falls_back_to_compat(self):
+        from starlette.requests import Request
+
+        seen = []
+
+        def handler(request):
+            seen.append(str(request.url))
+            codec = "h264" if "q=compat" in str(request.url) else "vvc"
+            return httpx.Response(200, headers={
+                "content-type": "video/mp4", "x-stream-codec": codec,
+                "content-length": "4", "content-range": "bytes 0-3/4",
+            }, content=b"\x00\x00\x00\x18")
+
+        request = Request({"type": "http", "method": "GET", "path": "/",
+                           "headers": [(b"range", b"bytes=0-3")],
+                           "query_string": b""})
+        url = "https://hg.invalid/api/stream/ep4?q=auto"
+        compat = "https://hg.invalid/api/stream/ep4?q=compat"
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            resp = await hls.proxy_media(request, url, client,
+                                        retry_urls=(compat,),
+                                        skip_codecs=("vvc",))
+            body = b"".join([chunk async for chunk in resp.body_iterator])
+        self.assertEqual(len(seen), 2)
+        self.assertIn("q=compat", seen[1])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(body, b"\x00\x00\x00\x18")
+
+
+    async def test_cooldown_retried_after_retry_after(self):
+        from starlette.requests import Request
+
+        calls = []
+
+        def handler(request):
+            calls.append(str(request.url))
+            if len(calls) == 1:
+                return httpx.Response(
+                    503, headers={"retry-after": "0.2"},
+                    json={"error": "上游限流，1 秒后重试",
+                          "code": "UPSTREAM_COOLDOWN"})
+            return httpx.Response(200, headers={
+                "content-type": "video/mp4", "content-length": "4",
+            }, content=b"\x00\x00\x00\x18")
+
+        request = Request({"type": "http", "method": "GET", "path": "/",
+                           "headers": [(b"range", b"bytes=0-3")],
+                           "query_string": b""})
+        url = "https://hg.invalid/api/stream/ep7?q=compat"
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            resp = await hls.proxy_media(request, url, client)
+            body = b"".join([chunk async for chunk in resp.body_iterator])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(body, b"\x00\x00\x00\x18")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -173,6 +173,15 @@ def _play_identity(store, body: dict):
             return media[0], media[1], fake.episode_guid(media[0], media[1])
     for key in ("item_guid", "guid"):
         value = str(body.get(key) or "")
+        if not value:
+            continue
+        season = store.resolve_season(value)
+        if season and store.get(season):
+            # 季级播放（剧集详情页直接点播放传季 guid）：进度记到剧级，
+            # 之后从 play/info 的续播才找得回来。
+            return season, 0, ""
+    for key in ("item_guid", "guid"):
+        value = str(body.get(key) or "")
         if value and store.get(value):
             return value, 0, ""
     return "", 0, ""

@@ -27,6 +27,16 @@ def make_tv():
                         for i in range(3)]})
 
 
+def make_direct_tv():
+    """全直链（红果 MP4）：没有清单可裁剪，续播只能靠客户端 seek。"""
+    return cms.OnlineTitle(
+        provider="s_1", vod_id="state-direct", title="直链续播测试",
+        type_name="短剧",
+        lines={"红果": [cms.Episode(f"第{i + 1}集",
+                                    f"https://hg.invalid/api/stream/e{i}?q=auto")
+                        for i in range(3)]})
+
+
 async def empty_json(*_args, **_kwargs):
     return JSONResponse({"code": 0, "msg": "", "data": {"list": [], "total": 0}})
 
@@ -251,6 +261,50 @@ class PlayStateTest(unittest.TestCase):
                 self.assertEqual(
                     client.put("/v/api/v1/item/favorite",
                                json={"guid": "0" * 32}).json()["code"], -6)
+
+
+class IosResumeTest(unittest.TestCase):
+    """iOS 起播：HLS 清零靠清单裁剪，直链 MP4 必须把真实进度交给客户端。"""
+
+    IOS_UA = "Runner/1.13.1 (com.trim.media.ios; build:1131010) Flutter"
+
+    def setUp(self):
+        cfg = config.get()
+        cfg["playstate"] = {}
+        config.save(cfg)
+        playstate.reset()
+        playstate.load()
+
+    def _ios_info(self, client, guid, eg, ts):
+        client.post("/v/api/v1/play/record", json={
+            "guid": guid, "item_guid": eg,
+            "media_guid": fake.ep_media_guid(eg), "ts": ts, "duration": 600})
+        resp = client.post("/v/api/v1/play/info", json={"item_guid": eg},
+                           headers={"User-Agent": self.IOS_UA})
+        return resp.json()["data"]
+
+    def test_direct_media_keeps_progress_for_ios(self):
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([make_direct_tv()])[0]
+            guid = brief["guid"]
+            eg = fake.episode_guid(guid, 1)
+            info = self._ios_info(client, guid, eg, 120)
+            self.assertEqual(info["item"]["guid"], eg)
+            # 直链没有清单可裁剪：抹掉进度就等于永远从头播。
+            self.assertEqual(info["item"]["watched_ts"], 120)
+            self.assertEqual(info["ts"], 120)
+
+    def test_hls_media_still_zeroed_for_ios(self):
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([make_tv()])[0]
+            guid = brief["guid"]
+            eg = fake.episode_guid(guid, 1)
+            info = self._ios_info(client, guid, eg, 120)
+            # HLS 走服务端裁剪，进度清零避免 App 复用旧 fncache 会话转圈。
+            self.assertEqual(info["item"]["watched_ts"], 0)
+            self.assertEqual(info["ts"], 0)
 
 
 class PlayStateIsolationTest(unittest.TestCase):

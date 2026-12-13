@@ -9,6 +9,7 @@ import fake
 import hls
 import hongguo
 import upstream
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
@@ -252,6 +253,25 @@ class MediaRangeTest(unittest.TestCase):
         self.assertIn("#EXT-X-DISCONTINUITY", out)
         self.assertIn("b.ts", out)
         self.assertNotIn("a.ts\n#EXT-X-DISCONTINUITY", out)
+
+    def test_is_ios_recognizes_new_app_bundle(self):
+        """1.37 起包名从 com.trim.media.ios 改为 com.trim.app.ios，都要认。"""
+        def make(ua):
+            scope = {"type": "http", "method": "GET", "path": "/",
+                     "query_string": b"",
+                     "headers": [(b"user-agent", ua.encode())]}
+            return appmod._is_ios(Request(scope))
+
+        self.assertTrue(make(
+            "Runner/1.13.0 (com.trim.media.ios; build:1130000; iOS 27.2)"))
+        self.assertTrue(make(
+            "Runner/1.37.3 (com.trim.app.ios; build:1137000; iOS 27.2)"))
+        self.assertTrue(make(
+            "Runner/1.37.3 (com.trim.app.ios; build:1137000; iOS 27.2) "
+            "iPhone15,2"))
+        self.assertFalse(make("okhttp/4.12.0"))
+        self.assertFalse(make(
+            "Runner/1.37.3 (com.trim.app.tvos; build:1137000; tvOS 27.2)"))
 
 
 class HongguoFallbackTest(unittest.TestCase):

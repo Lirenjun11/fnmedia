@@ -677,10 +677,29 @@ def decode_seg(token: str) -> tuple[str, str, str]:
 _SEG_IDS: dict[str, tuple[str, float]] = {}
 _SEG_ID_TTL = 6 * 3600.0
 _SEG_ID_MAX = 60000
+# 分片短 id 按「播放会话」轮换：确定性哈希会让 fncache 认定「上次缓存的
+# 残缺分片仍然有效」，第二次播放（尤其上次中途退出）只吃本地残缺缓存、
+# 不再请求分片，表现就是转圈且服务端 0 分片请求。每次 play/info、
+# play/play 都换一批 id，旧 id 仍留在 map 里可用（不会 404），新清单的
+# 地址则一定无法命中旧缓存。
+_SEG_EPOCH: dict = {"nonce": ""}
+
+
+def bump_seg_nonce() -> None:
+    """每次新的播放意图调用一次（play/info、play/play）。"""
+    stamp = f"{time.time_ns()}".encode()
+    _SEG_EPOCH["nonce"] = hashlib.blake2s(stamp, digest_size=4).hexdigest()
+
+
+def _seg_nonce() -> str:
+    if not _SEG_EPOCH["nonce"]:
+        bump_seg_nonce()
+    return _SEG_EPOCH["nonce"]
 
 
 def short_seg_id(token: str) -> str:
-    sid = hashlib.blake2s(token.encode(), digest_size=8).hexdigest()
+    sid = hashlib.blake2s(
+        f"{token}:{_seg_nonce()}".encode(), digest_size=8).hexdigest()
     _SEG_IDS[sid] = (token, time.monotonic() + _SEG_ID_TTL)
     if len(_SEG_IDS) > _SEG_ID_MAX:
         now = time.monotonic()
@@ -836,7 +855,14 @@ def build_playlist_meta(text: str, child: dict | None = None) -> dict:
 
 
 _PLAYLISTS: dict = {}
-_PLAYLIST_TTL = 120.0
+# 点播 VOD 清单内容不变（分片 token 是我们自己的编码，不过期），缓存给足
+# 30 分钟：慢源清单抓一次要 5s+，播放器对清单响应只有 ~5s 耐心，TTL 过短
+# 会造成「隔一段时间再点同一部片就转圈」（现场冷抓撞超时）。
+_PLAYLIST_TTL = 1800.0
+# 直播/EVENT 清单（没有 ENDLIST）会边转码边追加分片：缓存久了播放器就只
+# 看到开头一小段、播到缓存末尾就停（红果 VVC 转码清单就是 EVENT）。这类
+# 清单只缓存一两秒，播放器按 target duration 刷新时能拿到新增分片。
+_PLAYLIST_LIVE_TTL = 2.0
 
 
 def remember_playlist_text(key: tuple, text: str, base: str, meta: dict) -> None:
@@ -851,14 +877,16 @@ def get_playlist_text(key: tuple) -> tuple[str, str, dict] | None:
     if not hit:
         return None
     ts, text, base, meta = hit
-    if time.monotonic() - ts > _PLAYLIST_TTL:
+    ttl = _PLAYLIST_TTL if (meta or {}).get("has_endlist") \
+        else _PLAYLIST_LIVE_TTL
+    if time.monotonic() - ts > ttl:
         _PLAYLISTS.pop(key, None)
         return None
     return text, base, meta
 
 
 _META: dict = {}
-_META_TTL = 120.0
+_META_TTL = _PLAYLIST_TTL
 
 
 def remember_playlist_meta(key: tuple, meta: dict) -> None:
@@ -1169,6 +1197,21 @@ def playlist_response(text: str, base: str, seg_prefix: str,
 _MEDIA_READ_TIMEOUT = 45.0
 # 源站瞬时错误：这些码值得换地址/换档位重试一次，而不是直接怼给播放器。
 _RETRY_CODES = (408, 425, 429, 500, 502, 503, 504)
+# 上游限流时最多等多久再重试同一档。红果 compat 的熔断窗口会从 30s 逐级
+# 翻倍到 4~5 分钟：等完 30s 再试会把窗口越推越长，所以只等很短的冷却。
+_MEDIA_COOLDOWN_WAIT = 5.0
+
+
+def _cooldown_wait(resp: httpx.Response, body: str) -> float:
+    """上游限流的等待秒数：优先 Retry-After，其次从错误体里解析。"""
+    raw = str(resp.headers.get("retry-after") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    match = re.search(r"(\d+)\s*秒", body or "")
+    return float(match.group(1)) if match else 0.0
 
 
 async def _open_media(client: httpx.AsyncClient, url: str, headers: dict,
@@ -1196,12 +1239,18 @@ async def _error_body(resp: httpx.Response, limit: int = 200) -> str:
 async def proxy_media(request: Request, url: str, client: httpx.AsyncClient,
                       timeout: float = _MEDIA_READ_TIMEOUT,
                       on_headers=None,
-                      retry_urls: tuple[str, ...] = ()) -> StreamingResponse | Response:
+                      retry_urls: tuple[str, ...] = (),
+                      skip_codecs: tuple[str, ...] = (),
+                      on_skip=None) -> StreamingResponse | Response:
     """转发媒体流；源站 5xx/429 时按 ``retry_urls`` 顺序再试一次。
 
     ``retry_urls`` 用于红果这类「高清通道被限流、低档还能出流」的源：首档
     返回 503/空响应时换 compat（360P H.264）重取，播放器拿到的是可播的
     流，而不是一个让它无限转圈的错误码。
+
+    ``skip_codecs`` 是播放器解不了的编码（红果部分分集给 VVC/H.266，
+    iOS 原生播放器直接报 HTTP ERROR）：命中就关掉当前响应、换下一个地址
+    （通常是 H.264 的 compat 档）。只读响应头，不读正片内容。
     """
     headers = {"User-Agent": _UA}
     for key in ("range", "if-range", "if-none-match"):
@@ -1213,7 +1262,9 @@ async def proxy_media(request: Request, url: str, client: httpx.AsyncClient,
     headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
     targets = (url,) + tuple(u for u in retry_urls if u)
     resp: httpx.Response | None = None
-    for index, target in enumerate(targets):
+    index, tries = 0, 0
+    while index < len(targets):
+        target = targets[index]
         started = time.monotonic()
         try:
             resp = await _open_media(client, target, headers, timeout)
@@ -1223,22 +1274,54 @@ async def proxy_media(request: Request, url: str, client: httpx.AsyncClient,
                         f"try{index + 1} {target[:100]}")
             if index + 1 < len(targets):
                 await asyncio.sleep(0.8)
+                index += 1
+                tries = 0
                 continue
             raise
         if resp.status_code < 400:
+            codec = str(resp.headers.get("x-stream-codec") or "").strip().lower()
+            if skip_codecs and codec in skip_codecs and index + 1 < len(targets):
+                # 这个档位是播放器解不了的编码：关掉换下一档，别把花屏/
+                # 解不出来的流交给播放器（表现是「播放失败：HTTP ERROR」）。
+                if on_skip:
+                    try:
+                        on_skip(dict(resp.headers))
+                    except Exception:  # noqa: BLE001 - 记录失败不影响取流
+                        pass
+                runtime.log(f"media codec skip: {codec} try{index + 1} "
+                            f"{target[:100]}")
+                await resp.aclose()
+                resp = None
+                index += 1
+                tries = 0
+                continue
             if index:
                 runtime.log(f"media retry ok: try{index + 1} "
                             f"{resp.status_code} {target[:100]} "
                             f"{time.monotonic() - started:.1f}s")
             break
         body = await _error_body(resp)
+        status = resp.status_code
+        wait = _cooldown_wait(resp, body)
         await resp.aclose()
-        runtime.log(f"media upstream {resp.status_code}: try{index + 1} "
+        runtime.log(f"media upstream {status}: try{index + 1} "
                     f"{target[:100]} body={body[:120]!r}")
-        if resp.status_code not in _RETRY_CODES or index + 1 >= len(targets):
-            return Response(status_code=resp.status_code, headers={
-                "Cache-Control": "no-store", "Connection": "close"})
-        await asyncio.sleep(0.8)
+        if status in _RETRY_CODES:
+            # 上游限流（红果 compat 档常见）会带「N 秒后重试」：等它给的
+            # 秒数再取同一档，别把 503 直接丢给播放器（客户端只会显示
+            # HTTP ERROR）。等太久的直接放弃，免得播放器超时。
+            if 0 < wait <= _MEDIA_COOLDOWN_WAIT and tries < 2:
+                tries += 1
+                runtime.log(f"media cooldown wait {wait:.0f}s: try{index + 1}")
+                await asyncio.sleep(wait + 0.5)
+                continue
+            tries = 0
+            if index + 1 < len(targets):
+                await asyncio.sleep(0.8)
+                index += 1
+                continue
+        return Response(status_code=status, headers={
+            "Cache-Control": "no-store", "Connection": "close"})
     if resp is None:
         return Response(status_code=502, headers={"Connection": "close"})
     out_headers = {}

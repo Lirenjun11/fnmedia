@@ -191,6 +191,21 @@ class AclTest(unittest.TestCase):
         finally:
             acl.reset(token)
 
+    def test_unriched_stub_is_not_dropped(self):
+        """内存 LRU 卸掉分集的 stub（line_names 还在）不能判成无片源。
+
+        TitleStore 只给最近 RICH_MAX 条保留 lines，其余条目 lines 清空但
+        line_names 保留。ACL 开启时旧实现走到逐线裁剪，keep 为空返回 None，
+        起播/详情全部透传官方，客户端提示「视频文件不存在」。
+        """
+        self.enable(grants={})
+        token = self.as_user("u1")
+        try:
+            stub = brief_of(provider="s_1", lines={}, names=["L1"])
+            self.assertIs(acl.filter_brief(stub), stub)
+        finally:
+            acl.reset(token)
+
     def test_pending_brief_respects_source_grants(self):
         """没有线路也要按源授权裁剪：未授权源照样整条不可用。"""
         self.enable(grants={"u1": {"libs": [], "sources": ["s_2"]}})

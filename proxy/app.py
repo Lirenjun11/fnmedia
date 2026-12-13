@@ -451,8 +451,11 @@ def _is_ios(request: Request) -> bool:
     ua = _ua(request).lower()
     if "tvos" in ua:
         return False
-    return ("com.trim.media.ios" in ua or "iphone" in ua
-            or "ipad" in ua or "alamofire" in ua)
+    # 1.37 起 App 包名从 com.trim.media.ios 改为 com.trim.app.ios（播放器
+    # 并入飞牛主 App），两个包名都要认，否则新 App 全走非 iOS 分支：续播
+    # 注入 EXT-X-START 后 fncache 卡死转圈。
+    return ("com.trim.media.ios" in ua or "com.trim.app.ios" in ua
+            or "iphone" in ua or "ipad" in ua or "alamofire" in ua)
 
 
 async def _passthrough(request: Request):
@@ -583,6 +586,24 @@ def _is_direct_media(url: str) -> bool:
     if hongguo.STREAM_MARK in path:
         return True
     return ".m3u8" not in path and path.endswith(_DIRECT_EXT)
+
+
+def _direct_only(brief: dict, index: int) -> bool:
+    """这一集所有线路都是直链媒体（如红果 MP4）。
+
+    直链没有 m3u8 清单可裁剪，服务端「清零进度 + 裁清单」的续播方案用不上，
+    只能把真实进度交给客户端 seek；有任意一条 HLS 线路时仍按原方案处理。
+    """
+    names = brief.get("line_names") or []
+    if not names:
+        return False
+    for line in range(len(names)):
+        picked = _pick(brief, line, index)
+        if not picked:
+            continue
+        if not _is_direct_media(picked[0]):
+            return False
+    return True
 
 
 def _hg_compat_for_browser(request: Request, url: str) -> str:
@@ -874,6 +895,9 @@ async def season_route(guid: str, request: Request):
         brief = _brief(store, tv_guid) if tv_guid else None
     if not brief:
         return await _passthrough(request)
+    # 条目可能已被内存 LRU 卸掉分集（只剩元数据 stub）：先回源补一次，
+    # 否则季/集列表是空的，客户端根本没得选。
+    brief = await _online_brief(request, brief) or brief
     meta = await _series_meta(request, brief)
     rows = fake.season_list(brief, meta,
                             _resume_index(store, brief["guid"]))
@@ -915,7 +939,13 @@ async def episode_route(guid: str, request: Request):
         brief = _brief(store, tv_guid) if tv_guid else None
     if not brief:
         return await _passthrough(request)
+    brief = await _online_brief(request, brief) or brief
     rows = _apply_episode_progress(fake.episode_list(brief), tv_guid)
+    # 一行摘要：客户端「只能播前几集」时，先看这里下发了几集、believes
+    # 的分集数是多少（红果等源分集来自详情，回源失败就只有标题）。
+    runtime.log(f"episode/list: {brief.get('title', '')[:24]} "
+                f"n={len(rows)} eps={brief.get('episodes')} "
+                f"lines={len(brief.get('line_names') or [])}")
     return JSONResponse(fake.ok(fake.normalize_cards(rows, _ua(request))))
 
 
@@ -945,6 +975,7 @@ async def item_list_route(request: Request):
         return await _passthrough(request)
     brief = _brief(store, parent)
     if brief and brief.get("is_tv"):
+        brief = await _online_brief(request, brief) or brief
         meta = await _series_meta(request, brief)
         rows = fake.normalize_cards(
             fake.season_list(brief, meta, _resume_index(store, brief["guid"])),
@@ -953,6 +984,7 @@ async def item_list_route(request: Request):
     tv_guid = store.resolve_season(parent)
     brief = _brief(store, tv_guid) if tv_guid else None
     if brief:
+        brief = await _online_brief(request, brief) or brief
         rows = _apply_episode_progress(fake.episode_list(brief), tv_guid)
         rows = fake.normalize_cards(rows, _ua(request))
         return JSONResponse(fake.ok(_listing(rows)))
@@ -976,7 +1008,13 @@ async def stream_list_post(request: Request):
 async def _stream_list_impl(guid: str, request: Request):
     store = request.app.state.store
     if not store.resolve_episode(guid) and not _brief(store, guid):
-        await _ensure_vlib(store, request.app.state.src, guid)
+        season = store.resolve_season(guid)
+        if season and _brief(store, season):
+            # 剧集详情页的「播放」传的是季 guid：按剧级处理，下面的续播/
+            # 分集逻辑才会走 is_tv 分支（否则透传官方报「视频文件不存在」）。
+            guid = season
+        else:
+            await _ensure_vlib(store, request.app.state.src, guid)
     ep = store.resolve_episode(guid)
     if ep:
         tv_guid, ep_index = ep
@@ -1452,6 +1490,61 @@ async def _drpy_play_url(request: Request, brief: dict, line: int,
     return got
 
 
+async def _hg_play_url(request: Request, brief: dict, line: int, index: int,
+                       url: str) -> str:
+    """红果分集按真实编码选档：VVC/AV1 换官方 H.264 兼容档（不转码）。
+
+    ``/api/stream?q=auto`` 在 VVC 分集上拿到的是播放器解不了的编码（iOS 报
+    HTTP ERROR）；但服务端转码（``/api/tc``）太吃 CPU，这里只换源站现成的
+    ``q=compat`` 档（360P H.264 直链，不占服务端 CPU）。
+
+    只在**本次播放**换档，不改写 brief：红果的档位随上游变化（官方 SDK 通道
+    恢复后同一集就是 HEVC），写回兼容档会让这一集以后永远停在 360P。
+    """
+    text = str(url or "")
+    if hongguo.STREAM_MARK not in text:
+        return text
+    provider = str(brief.get("provider") or "")
+    source = hongguo.find_source(provider)
+    if not hongguo.enabled(source):
+        return text
+    ep = hongguo.episode_of(text)
+    if not ep:
+        return text
+    codec = hongguo.recall_codec(text)
+    if not codec:
+        try:
+            codec = await hongguo.codec_of(request.app.state.src, source, ep)
+        except Exception as exc:  # noqa: BLE001 - 探测失败按原地址播
+            runtime.log(f"hongguo codec probe failed: {type(exc).__name__}")
+            codec = ""
+        if codec:
+            hongguo.remember_codec(text, codec)
+    if codec and codec in hongguo.UNPLAYABLE_CODECS:
+        compat = hongguo.compat_play_url(source, ep)
+        if compat and compat != text:
+            runtime.log(f"hongguo play: ep{index + 1} {codec} -> compat 360p")
+            return compat
+        return text
+    if codec and hongguo.is_compat_url(text):
+        # 旧版本为 VVC 分集把地址改写成兼容档并写进了 brief：上游恢复可播编码
+        # 后换回自动档，并把 brief 里的地址改回去，否则会一直播 360P。
+        auto = hongguo.stream_url(source, ep, "auto")
+        names = brief.get("line_names") or []
+        name = names[line] if 0 <= line < len(names) else ""
+        eps = (brief.get("lines") or {}).get(name) or []
+        if 0 <= index < len(eps) and isinstance(eps[index], dict):
+            eps[index]["url"] = auto
+            eps[index]["direct"] = True
+            try:
+                request.app.state.store.put_brief(brief)
+            except Exception as exc:  # noqa: BLE001 - 写回失败不影响本次播放
+                runtime.log(f"hongguo put_brief failed: {type(exc).__name__}")
+        runtime.log(f"hongguo play: ep{index + 1} {codec} compat -> auto")
+        return auto
+    return text
+
+
 def _identity(store: cms.TitleStore, guid: str) -> tuple[str, str, str] | None:
     ep = store.resolve_episode(guid)
     if ep:
@@ -1490,11 +1583,15 @@ async def _ensure_vlib(store: cms.TitleStore, client, guid: str,
 
 
 def _play_ref(store: cms.TitleStore, value: str) -> dict | None:
-    """把客户端给的任意标识（item/media/video/剧 guid）解析成统一播放引用。
+    """把客户端给的任意标识（item/media/video/季/剧 guid）解析成统一播放引用。
 
     搜索结果的播放链只传 media_guid，虚拟库进来的客户端可能传 item_guid、
     甚至直接传剧/集 guid，所以四条链路（play/info、play/play、stream、
     media/range）都走这一个入口，避免某条入口认不出标识而透传给官方。
+
+    季 guid 也要认：搜索出来的剧集，App 打开详情后直接点「播放」传的是
+    `season/list` 里的季 guid（不是剧 guid），不认就落回官方透传，客户端
+    提示「视频文件不存在，可能是被删除或移动」。
     """
     value = str(value or "")
     if not value:
@@ -1509,6 +1606,12 @@ def _play_ref(store: cms.TitleStore, value: str) -> dict | None:
         if _brief(store, guid):
             return {"guid": guid, "index": index, "media": value,
                     "video": _video_guid_for(guid, index, value), "episode": ""}
+    season = store.resolve_season(value)
+    if season and _brief(store, season):
+        # 季级播放按「从上次看到的那一集继续」处理（由 play/info 的 is_tv
+        # 分支决定 index），这里给剧级 media guid，不覆盖成第 1 集。
+        return {"guid": season, "index": 0, "media": fake.media_guid(season),
+                "video": fake.video_guid(season), "episode": ""}
     if _brief(store, value):
         return {"guid": value, "index": 0, "media": fake.media_guid(value),
                 "video": fake.video_guid(value), "episode": ""}
@@ -1582,9 +1685,43 @@ def _revive_ref(store: cms.TitleStore, values: list[str]) -> dict | None:
     return None
 
 
-async def _resolve_play_ref(store: cms.TitleStore, client,
-                            body: dict) -> dict | None:
+async def _revive_brief(request: Request, value: str) -> bool:
+    """按 guid 从浏览缓存里复位被内存 store 淘汰的条目。
+
+    ``TitleStore`` 是进程级 LRU（分类预热、浏览新片都会挤掉旧条目），客户端
+    搜索结果里缓存的卡片过一会再点，guid 就反查不到了。此时直接透传官方，
+    客户端只会看到「视频文件不存在，可能是被删除或移动」。``briefcache``
+    里还留着元数据，复位后由 ``_online_brief`` 按需回源补线路。
+    """
+    store = request.app.state.store
+    guid = briefcache.find(value)
+    if not guid:
+        runtime.log(f"revive miss: {str(value)[:40]}")
+        return False
+    brief = briefcache.get(guid)
+    if not brief:
+        return False
+    try:
+        registered = store.put_brief(brief)
+    except Exception as exc:  # noqa: BLE001 - 复位失败按原样透传
+        runtime.log(f"revive failed: {type(exc).__name__}")
+        return False
+    if _play_ref(store, value):
+        runtime.log(f"revive brief: {str(brief.get('title') or '')[:24]}")
+        return True
+    # 分集级 guid 要先有真实分集表才能反查：补一次详情再试。
+    brief = store.get(guid) or registered
+    await _online_brief(request, brief)
+    revived = bool(_play_ref(store, value))
+    runtime.log(f"revive brief: {str(brief.get('title') or '')[:24]} "
+                f"refetch={'ok' if revived else 'fail'}")
+    return revived
+
+
+async def _resolve_play_ref(request: Request, body: dict) -> dict | None:
     """按客户端可能使用的字段顺序解析播放引用；未绑定的榜单条目现场绑定。"""
+    store = request.app.state.store
+    client = request.app.state.src
     values: list[str] = []
     for key in ("media_guid", "video_guid", "item_guid", "guid"):
         value = str(body.get(key) or "")
@@ -1595,6 +1732,10 @@ async def _resolve_play_ref(store: cms.TitleStore, client,
         if ref:
             return ref
         if await _ensure_vlib(store, client, value):
+            ref = _play_ref(store, value)
+            if ref:
+                return ref
+        if await _revive_brief(request, value):
             ref = _play_ref(store, value)
             if ref:
                 return ref
@@ -1609,6 +1750,9 @@ async def _media_target(request: Request, mg: str, enforce: bool = True):
     resolved = store.resolve_media(mg)
     if not resolved and await _ensure_vlib(
             store, request.app.state.src, mg, ignore_acl=not enforce):
+        resolved = store.resolve_media(mg)
+    if not resolved and await _revive_brief(request, mg):
+        # 条目被内存 LRU 整条淘汰：从浏览缓存复位后再查一次 media 映射。
         resolved = store.resolve_media(mg)
     if not resolved:
         return None
@@ -1750,17 +1894,28 @@ def _resume_start(guid: str, brief: dict, index: int) -> int:
 async def play_info_route(request: Request):
     body = await _body(request)
     store = request.app.state.store
-    ref = await _resolve_play_ref(store, request.app.state.src, body)
+    ref = await _resolve_play_ref(request, body)
     _dump_play("info", body, ref)
     if not ref:
-        runtime.log(f"play/info unresolved keys={sorted(body)}")
+        ids = {k: str(body.get(k) or "") for k in
+               ("media_guid", "video_guid", "item_guid", "guid")
+               if k in body}
+        runtime.log(f"play/info unresolved keys={sorted(body)} ids={ids}")
         return await _passthrough(request)
     guid, mg, vg = ref["guid"], ref["media"], ref["video"]
+    # 新的一次播放意图：换一批分片短 id，避免 fncache 复用上次的残缺缓存。
+    hls.bump_seg_nonce()
     if ref["episode"]:
         brief = _brief(store, guid)
         if not brief:
             return await _passthrough(request)
         brief = await _online_brief(request, brief) or brief
+        if not brief.get("lines"):
+            # 源站详情取不到（如红果上游 502）：不能伪造一集给客户端，
+            # 否则 App 会拿这个集 guid 再来起播，只能看到官方的
+            # 「视频文件不存在，可能是被删除或移动」。这里直接给明确提示。
+            runtime.log(f"play/info no lines: {brief.get('title', '')[:24]}")
+            return _err("该片源站暂不可用，请稍后重试", 404)
         index = ref["index"]
         info = fake.episode_play_info(brief, index, ref["episode"])
         canonical = guid
@@ -1769,6 +1924,9 @@ async def play_info_route(request: Request):
         if not brief:
             return await _passthrough(request)
         brief = await _online_brief(request, brief) or brief
+        if not brief.get("lines"):
+            runtime.log(f"play/info no lines: {brief.get('title', '')[:24]}")
+            return _err("该片源站暂不可用，请稍后重试", 404)
         if brief.get("is_tv"):
             # 集级 media/video guid 已经带了对的集号，绝不能被续播覆盖：
             # 详情页选集后起播走的正是这条路径，覆盖回去就会变成第 1 集
@@ -1802,10 +1960,33 @@ async def play_info_route(request: Request):
         meta = hls.get_playlist_meta((canonical, 0, index)) or {}
         if not item.get("duration") and meta.get("duration"):
             item["duration"] = int(meta["duration"])
+    if _is_ios(request):
+        # TV App（build 1130010 起）对「有播放进度的条目」直接复用本地
+        # fncache 播放会话：只报 play/info、不请求任何媒体，转圈；清 App
+        # 缓存也无效。实测 play_config=None 不能阻止，于是把进度一并抹掉，
+        # 让 App 认为是全新起播、走完整链路——续播点由服务端清单裁剪实现
+        # （media/range/preset 从播放记录取 start 裁到断点），App 无需 seek。
+        info["play_config"] = None
+        # 但直链 MP4（红果等）没有清单可裁剪：清零就等于永远从头播。
+        # 这类分集必须把真实进度交给客户端 seek，HLS 分集保持清零方案。
+        if not _direct_only(brief, index):
+            info["ts"] = 0
+            if isinstance(item, dict):
+                item["ts"] = 0
+                item["watched_ts"] = 0
+            pos = 0
     runtime.log(f"play/info: {brief.get('title', '')[:30]} "
-                f"ep{index + 1} ts={pos} resume={pos > 0}")
+                f"ep{index + 1} ts={pos} resume={pos > 0} "
+                f"ref={'ep' if ref['episode'] else 'title'} "
+                f"ig={str(body.get('item_guid') or '')[:12]}")
     # 播放页一打开就开始抓清单，等播放器真正请求 media/range/preset 时已就绪。
     _prewarm_online(request, brief, canonical, index, 0)
+    if _is_ios(request):
+        # TV App（build 1130010 起）对非空 play_config 会复用本地 fncache
+        # 播放会话：续播只报 play/info、不请求任何媒体，直接转圈。回退为
+        # null（0.0.2.17 行为）强制它走服务端起播链路；iOS 上跳过片头/片尾
+        # 因此不可用（Web/其他端不受影响）。
+        info["play_config"] = None
     payload = fake.ok(fake.normalize_detail(info, _ua(request)))
     if danmaku.available():
         # 单集影片统一 0/0：同一部片在不同接口会给出 (0,0)/(0,1)/(1,1)，
@@ -1914,7 +2095,7 @@ async def ext_skip_marks_delete(request: Request):
 async def stream_post(request: Request):
     body = await _body(request)
     store = request.app.state.store
-    ref = await _resolve_play_ref(store, request.app.state.src, body)
+    ref = await _resolve_play_ref(request, body)
     _dump_play("stream", body, ref)
     if not ref:
         runtime.log(f"stream unresolved keys={sorted(body)}")
@@ -1999,6 +2180,8 @@ async def media_range_route(file_hash: str, request: Request):
         return Response(status_code=404)
     # py 源的 TVBox 内部 ID 在这里换成真实地址；换不到再 404。
     url = await _drpy_play_url(request, brief, line, index, url)
+    # 红果分集：VVC/AV1 换官方 H.264 兼容档（不转码，不占服务端 CPU）。
+    url = await _hg_play_url(request, brief, line, index, url)
     if not str(url).startswith(("http://", "https://")):
         return Response(status_code=404)
     # 网页端不支持 HEVC：红果换到 compat（H.264），否则只有声音没有画面。
@@ -2028,6 +2211,9 @@ async def media_range_route(file_hash: str, request: Request):
                 total = float(meta.get("duration") or 0)
                 if not (total > 0 and start > total * 0.95):
                     location += f"&start={start}"
+            # 每次播放 URL 都不同：fncache 按 URL 键控播放会话，不带 nonce 时
+            # App 会复用本地旧会话（续播只报 play/info、不请求媒体，转圈）。
+            location += f"&pv={int(time.time() * 1000) & 0xFFFFFFF}"
             return Response(status_code=302, headers={"Location": location})
         # 其它端保持原逻辑：302 到媒体清单，避免多包一层 master 等待。
         return Response(status_code=302, headers={
@@ -2039,14 +2225,24 @@ async def media_range_route(file_hash: str, request: Request):
         _mark_bad_line(guid, line)
         return Response(status_code=404)
     retry = ()
+    skip = ()
+    on_skip = None
     if hongguo.STREAM_MARK in url:
+        skip = hongguo.UNPLAYABLE_CODECS
+        on_skip = hongguo.codec_hook(url)
         alt = hongguo.compat_url(url)
-        retry = (alt,) if alt else ()
+        if alt and hongguo.needs_compat(url):
+            # 已知这一集是 VVC/AV1（播放器解不了）：直接取 compat（H.264），
+            # 少打一次上游——红果上游限流很紧，多一次请求就可能冷却。
+            url = alt
+        else:
+            retry = (alt,) if alt else ()
     started = time.monotonic()
     resp = await hls.proxy_media(request, url, request.app.state.src,
                                  timeout=hls._MEDIA_READ_TIMEOUT,
                                  on_headers=hongguo.quality_hook(url),
-                                 retry_urls=retry)
+                                 retry_urls=retry, skip_codecs=skip,
+                                 on_skip=on_skip)
     runtime.log(f"media/range direct: {brief.get('title', '')[:24]} "
                 f"ep{index + 1} {resp.status_code} "
                 f"{time.monotonic() - started:.1f}s")
@@ -2057,12 +2253,14 @@ async def media_range_route(file_hash: str, request: Request):
 async def play_play(request: Request):
     body = await _body(request)
     store = request.app.state.store
-    ref = await _resolve_play_ref(store, request.app.state.src, body)
+    ref = await _resolve_play_ref(request, body)
     _dump_play("play", body, ref)
     if not ref:
         runtime.log(f"play/play unresolved keys={sorted(body)}")
         return await _passthrough(request)
     guid, index, mg = ref["guid"], ref["index"], ref["media"]
+    # 新的一次播放意图：换一批分片短 id，避免 fncache 复用上次的残缺缓存。
+    hls.bump_seg_nonce()
     brief = _brief(store, guid)
     if not brief:
         return await _passthrough(request)
@@ -2085,11 +2283,19 @@ async def play_play(request: Request):
         return _err("该线路暂不支持，请在红果服务里切换内置源", 404)
     # py 源的 TVBox 内部 ID 在这里换成真实地址；换不到再报错。
     url = await _drpy_play_url(request, brief, line, index, url)
+    # 红果：VVC/AV1 分集换官方 H.264 兼容档，否则播放器解不了。
+    url = await _hg_play_url(request, brief, line, index, url)
     if not str(url).startswith(("http://", "https://")):
         return _err("该线路暂时无法获取播放地址", 404)
     is_hls = not _is_direct_media(url)
     suffix = "preset.m3u8" if is_hls else "direct"
-    if not is_hls:
+    if is_hls:
+        # App 拿到 play_link 后立刻请求 preset；这里抢在它前面把清单预热好
+        # （play/info 只预热第 0 线，手动选线时那条线是冷的，慢源现场抓 5s+
+        # 会撞上播放器 ~5s 的清单超时，表现为拿到清单前就 quit、0 分片请求）。
+        # 缓存命中时这是空操作。
+        _warm_playlist_task(request, brief, guid, index, line)
+    else:
         # 红果直链：起播前先让源站把地址取好，切集不再干等 10–30 秒；
         # 剧集顺带预热下一集，连续追剧时切集几乎无等待。
         nxt = ""
@@ -2103,6 +2309,9 @@ async def play_play(request: Request):
     link = f"{ONLINE}/{mg}/{suffix}?line={line}&index={index}"
     if not explicit:
         link += "&auto=1"
+    # 每次播放 URL 都不同：fncache 按 URL 键控播放会话，App 不会复用本地
+    # 旧会话（否则续播只报 play/info、不请求媒体，转圈）；preset 忽略该参数。
+    link += f"&pv={int(time.time() * 1000) & 0xFFFFFFF}"
     try:
         start = int(float(body.get("startTimestamp")
                           or body.get("start_ts") or 0))
@@ -2552,19 +2761,35 @@ async def direct_media(mg: str, request: Request):
         url = hls.ensure_public_target(picked[0])
     except ValueError:
         return Response(status_code=400)
+    # 红果：VVC/AV1 分集换官方 H.264 兼容档（直链，不转码）。
+    url = await _hg_play_url(request, brief, line, index, url)
+    if not _is_direct_media(url):
+        # 换址后是 HLS 清单：转到 preset 清单链路，别把 m3u8 当媒体流发出去
+        # （App 拿的是旧的 /direct 播放链接时会走到这里）。
+        return Response(status_code=302, headers={
+            "Location": f"{ONLINE}/{mg}/preset.m3u8?line={line}&index={index}"})
     # 网页端（preset 302 到这里）只能播 H.264，红果非 compat 档都是 HEVC。
     url = _hg_compat_for_browser(request, url)
     # 红果：高清档被限流（503/空响应）时换 compat（360P）重取一次，
     # 宁可降档也别让播放器无限转圈。
     retry = ()
+    skip = ()
+    on_skip = None
     if hongguo.STREAM_MARK in url:
+        skip = hongguo.UNPLAYABLE_CODECS
+        on_skip = hongguo.codec_hook(url)
         alt = hongguo.compat_url(url)
-        retry = (alt,) if alt else ()
+        if alt and hongguo.needs_compat(url):
+            # 已知 VVC/AV1：直接走 compat 档（H.264），省一次上游请求。
+            url = alt
+        else:
+            retry = (alt,) if alt else ()
     started = time.monotonic()
     resp = await hls.proxy_media(request, url, request.app.state.src,
                                  timeout=hls._MEDIA_READ_TIMEOUT,
                                  on_headers=hongguo.quality_hook(url),
-                                 retry_urls=retry)
+                                 retry_urls=retry, skip_codecs=skip,
+                                 on_skip=on_skip)
     runtime.log(f"direct: {brief.get('title', '')[:24]} ep{index + 1} "
                 f"line{line} {resp.status_code} "
                 f"{time.monotonic() - started:.1f}s")
