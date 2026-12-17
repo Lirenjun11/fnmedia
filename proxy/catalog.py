@@ -499,6 +499,10 @@ class Catalog:
         routes: dict[str, dict] = {}
         by_source: dict[str, dict] = {}
         for key, row in self._routes.items():
+            # 停用源的路由不再出现在管理页状态里（否则「停用片源后
+            # 虚拟库还显示它的分类」）；数据保留，重新启用即可恢复。
+            if not config.source_live(row.get("source_id")):
+                continue
             info = {"name": row.get("type_name", ""),
                     "source": row.get("source_name", ""),
                     "mdb": row.get("mdb", "Mix"),

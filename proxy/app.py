@@ -713,9 +713,8 @@ async def search_list(request: Request):
     if not sources or not keyword:
         return local
     cfg = config.get()
-    # 服务端防抖封顶 500ms：配置里设 1 秒时，每次搜索都白等一秒，
-    # 叠上聚合预算就顶到手机端的超时线了；500ms 仍能吸收连续输入。
-    debounce_ms = min(int(cfg.get("search_debounce_ms", 200)), 500)
+    # 防抖按配置生效（配置项范围 0–1000ms，管理页写多少就是多少）。
+    debounce_ms = max(0, int(cfg.get("search_debounce_ms", 200)))
     if debounce_ms > 0 and not await _search_is_latest(request, debounce_ms):
         # A newer query arrived while waiting: return official local results
         # only. The last request of the burst is the one that queries sources.

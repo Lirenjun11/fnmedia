@@ -25,6 +25,7 @@ export function PlaybackPage({ boot, refresh, notify }: Props) {
         search_timeout: Number(form.search_timeout),
         search_concurrency: Number(form.search_concurrency),
         search_debounce_ms: Number(form.search_debounce_ms),
+        search_cache_ttl: Number(form.search_cache_ttl),
         play_timeout: Number(form.play_timeout),
         online_first: Boolean(form.online_first),
         merge_sources: Boolean(form.merge_sources),
@@ -54,35 +55,41 @@ export function PlaybackPage({ boot, refresh, notify }: Props) {
       <section className="card">
         <div className="card-title">搜索</div>
         <p className="card-sub">
-          所有启用的源并行搜索，到点即返回已有结果并取消慢源。
+          所有启用的源并行搜索，到点即返回已有结果；未返回的慢源转后台继续，结果会缓存供下次搜索命中。
           输入防抖在扩展侧按会话合并连续搜索：录入过程中的中间词只返回官方本地结果，
           仅最后一次查询在线源，飞牛客户端的请求时机与官方结果不受影响。
         </p>
         <div className="grid">
           <div>
-            <label className="field">总预算（秒，0.5 – 30）</label>
-            <input type="number" step="0.1" min="0.5" max="30" value={form.search_timeout}
+            <label className="field" htmlFor="set-search-timeout">总预算（秒，0.5 – 30）</label>
+            <input id="set-search-timeout" type="number" step="0.1" min="0.5" max="30" value={form.search_timeout}
                    onChange={(e) => set('search_timeout', Number(e.target.value))} />
           </div>
           <div>
-            <label className="field">并发上限（1 – 16）</label>
-            <input type="number" min="1" max="16" value={form.search_concurrency}
+            <label className="field" htmlFor="set-search-concurrency">并发上限（1 – 16）</label>
+            <input id="set-search-concurrency" type="number" min="1" max="16" value={form.search_concurrency}
                    onChange={(e) => set('search_concurrency', Number(e.target.value))} />
           </div>
           <div>
-            <label className="field">参与搜索源上限（1 – 200）</label>
-            <input type="number" min="1" max="200" value={form.enabled_limit}
+            <label className="field" htmlFor="set-enabled-limit">参与搜索源上限（1 – 200）</label>
+            <input id="set-enabled-limit" type="number" min="1" max="200" value={form.enabled_limit}
                    onChange={(e) => set('enabled_limit', Number(e.target.value))} />
           </div>
           <div>
-            <label className="field">输入防抖（毫秒，0 关闭，最多 1000）</label>
-            <input type="number" min="0" max="1000" step="50"
+            <label className="field" htmlFor="set-search-debounce">输入防抖（毫秒，0 关闭，最多 1000）</label>
+            <input id="set-search-debounce" type="number" min="0" max="1000" step="50"
                    value={form.search_debounce_ms}
                    onChange={(e) => set('search_debounce_ms', Number(e.target.value))} />
           </div>
           <div>
-            <label className="field">播放清单超时（秒）</label>
-            <input type="number" step="0.5" min="2" max="30" value={form.play_timeout}
+            <label className="field" htmlFor="set-search-cache-ttl">搜索缓存（秒，0 关闭）</label>
+            <input id="set-search-cache-ttl" type="number" min="0" max="86400" step="60"
+                   value={form.search_cache_ttl}
+                   onChange={(e) => set('search_cache_ttl', Number(e.target.value))} />
+          </div>
+          <div>
+            <label className="field" htmlFor="set-play-timeout">播放清单超时（秒）</label>
+            <input id="set-play-timeout" type="number" step="0.5" min="2" max="30" value={form.play_timeout}
                    onChange={(e) => set('play_timeout', Number(e.target.value))} />
           </div>
         </div>
@@ -123,8 +130,8 @@ export function PlaybackPage({ boot, refresh, notify }: Props) {
           目标不可达时仍按原来的代理方式返回。清单始终由本模块改写，广告过滤不受影响。
           账号权限开启时自动禁用直连。
         </p>
-        <label className="field">强制走代理的域名（每行一个，也可用逗号分隔）</label>
-        <textarea rows={2} value={blockHosts}
+        <label className="field" htmlFor="set-block-hosts">强制走代理的域名（每行一个，也可用逗号分隔）</label>
+        <textarea id="set-block-hosts" rows={2} value={blockHosts}
                   placeholder={'例如：cdn.example.com'}
                   onChange={(e) => setBlockHosts(e.target.value)} />
         <div className="row end mt">
@@ -722,7 +729,7 @@ export function VirtualLibPage({ boot, refresh, notify }: Props) {
         <label className="row" style={{ cursor: 'pointer' }}>
           <input className="check" type="checkbox" checked={form.vlib_charts}
                  onChange={(e) => set('vlib_charts', e.target.checked)} />
-          <span>榜单四库：🎬热门电影 / 📺热门剧集 / 🌸动漫新番 / 🎤热门综艺</span>
+          <span>榜单四库：热门电影 / 热门剧集 / 动漫新番 / 热门综艺</span>
         </label>
         <p className="card-sub">
           展示层来自豆瓣公开榜单（片名、海报、评分），点进详情时才用片名聚合搜索
@@ -731,7 +738,7 @@ export function VirtualLibPage({ boot, refresh, notify }: Props) {
         <label className="row" style={{ cursor: 'pointer' }}>
           <input className="check" type="checkbox" checked={form.vlib_catalog}
                  onChange={(e) => set('vlib_catalog', e.target.checked)} />
-          <span>海量四库：🎞海量电影 / 📺海量剧集 / 🌸海量动漫 / 🎤海量综艺</span>
+          <span>海量四库：海量电影 / 海量剧集 / 海量动漫 / 海量综艺</span>
         </label>
         <p className="card-sub">
           从资源站 Apple CMS 分类表里按「最近更新」深翻，每页直连详情接口，

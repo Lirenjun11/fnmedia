@@ -7,7 +7,9 @@ export default function ThemeSwitch() {
       {THEME_OPTIONS.map((option) => (
         <button
           key={option.key}
+          type="button"
           className={`theme-seg ${theme === option.key ? 'active' : ''}`}
+          aria-pressed={theme === option.key}
           onClick={() => setTheme(option.key)}
         >
           <span className="theme-ico">{option.icon}</span>

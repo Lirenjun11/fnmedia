@@ -27,6 +27,8 @@ DEFAULTS = {
     "search_timeout": 2.5,
     "search_concurrency": 8,
     "search_debounce_ms": 200,
+    # 单源命中结果缓存有效期（秒）：0 = 不缓存
+    "search_cache_ttl": 600,
     "play_timeout": 8.0,
     "online_first": True,
     "merge_sources": True,
@@ -104,11 +106,13 @@ DEFAULTS = {
 _NUMERIC = {"enabled_limit": (1, 200), "search_timeout": (0.5, 30.0),
             "search_concurrency": (1, 16), "play_timeout": (2.0, 30.0),
             "update_interval_hours": (1, 168), "adfilter_head_skip": (0.0, 120.0),
-            "search_debounce_ms": (0, 1000), "vlib_refresh_hours": (1, 24),
+            "search_debounce_ms": (0, 1000), "search_cache_ttl": (0, 86400),
+            "vlib_refresh_hours": (1, 24),
             "danmaku_port": (1024, 65535), "danmaku_font_size": (16, 72),
             "danmaku_sub_offset": (-600, 600)}
 _INTEGERS = ("enabled_limit", "search_concurrency", "update_interval_hours",
-             "search_debounce_ms", "vlib_refresh_hours", "danmaku_port",
+             "search_debounce_ms", "search_cache_ttl", "vlib_refresh_hours",
+             "danmaku_port",
              "danmaku_font_size", "danmaku_sub_offset")
 _LOCK = threading.RLock()
 _cache: dict | None = None

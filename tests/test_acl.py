@@ -411,6 +411,55 @@ class AclTest(unittest.TestCase):
             self.assertEqual(resp.json()["data"]["grants"]["u1"]["sources"],
                              ["s_1", "s_2"])
 
+    def test_grant_prunes_stale_source_libs_and_keeps_source_removed(self):
+        """移出虚拟库映射的源，旧库键不能在保存时把它自动补回授权。"""
+        cfg = config.get()
+        orig_sources = list(cfg.get("vlib_sources") or [])
+        orig_split = cfg.get("vlib_split")
+        cfg["vlib_sources"] = ["s_1"]
+        cfg["vlib_split"] = "source_category"
+        config.save(cfg)
+        token = config.token()
+        try:
+            with TestClient(appmod.app) as client:
+                resp = client.post("/v/api/ext/acl/grant",
+                                   headers={"x-admin-token": token},
+                                   json={"uid": "u1",
+                                         "libs": ["src:s_1:*", "src:s_2:*"],
+                                         "sources": []})
+                data = resp.json()["data"]
+                self.assertEqual(data["grants"]["u1"]["libs"], ["src:s_1:*"])
+                self.assertEqual(data["grants"]["u1"]["sources"], ["s_1"])
+
+                resp = client.post("/v/api/ext/acl/grant",
+                                   headers={"x-admin-token": token},
+                                   json={"uid": "u1",
+                                         "libs": ["chart:movie", "src:s_2:*"],
+                                         "sources": []})
+                data = resp.json()["data"]
+                self.assertEqual(data["grants"]["u1"]["libs"], ["chart:movie"])
+                self.assertEqual(data["grants"]["u1"]["sources"], [])
+        finally:
+            cfg = config.get()
+            cfg["vlib_sources"] = orig_sources
+            cfg["vlib_split"] = orig_split
+            config.save(cfg)
+            acl.invalidate()
+
+    def test_acl_status_hides_disabled_sources(self):
+        cfg = config.get()
+        cfg["acl_grants"] = {"u1": {"libs": ["chart:movie"],
+                                   "sources": ["s_1", "s_3"]}}
+        config.save(cfg)
+        token = config.token()
+        with TestClient(appmod.app) as client:
+            resp = client.get("/v/api/ext/acl/status",
+                              headers={"x-admin-token": token})
+        data = resp.json()["data"]
+        ids = [s["id"] for s in data["sources"]]
+        self.assertNotIn("s_3", ids)
+        self.assertEqual(data["grants"]["u1"]["sources"], ["s_1"])
+
     def test_enable_requires_grant_when_defaults_deny(self):
         """默认全禁 + 一条授权都没有 = 开启即全员无内容，必须拦住。"""
         cfg = config.get()

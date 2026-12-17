@@ -725,6 +725,72 @@ async def clear_cache(request: Request):
 
 # --------------------------------------------------------------- 账号权限
 
+def _prune_grant_libs(libs: list, valid_src: set[str] | None,
+                      valid_keys: set[str] | None = None) -> list[str]:
+    """清掉陈旧授权库键。
+
+    按源映射虚拟库（vlib_sources 非空）时，源被移出映射 / 被停用、或该源的
+    分类已变更后，对应的 ``src:<sid>:...`` 库键就失效了；旧版 4+4 模式
+    （vlib_sources 为空）保持历史键不动。陈旧键如果一直留着，保存授权时会
+    被当成「勾了库就等于勾了源」把用户刚取消的源又自动加回来，表现为
+    授权里的源去不掉，库数量也虚高。
+    """
+    if valid_src is None:
+        return sorted({str(x).strip() for x in libs or [] if str(x).strip()})
+    valid = valid_keys or set()
+    out: list[str] = []
+    for raw in libs or []:
+        key = str(raw).strip()
+        if not key:
+            continue
+        if key == "*":
+            out.append(key)
+            continue
+        if key.endswith(":*"):
+            prefix = key[:-1]
+            if prefix.startswith("src:"):
+                sid = prefix.split(":")[1] if prefix.count(":") >= 1 else ""
+                if sid in valid_src:
+                    out.append(key)
+            elif any(k.startswith(prefix) for k in valid):
+                out.append(key)
+            continue
+        if key.startswith("src:"):
+            sid = key.split(":")[1] if key.count(":") >= 1 else ""
+            if sid in valid_src and key in valid:
+                out.append(key)
+            continue
+        if key in valid:
+            out.append(key)
+    return sorted(set(out))
+
+
+def _grant_lib_scope() -> tuple[set[str] | None, set[str]]:
+    """当前虚拟库按源映射时允许保留的源 id 集合；None = 不裁剪（旧模式）。
+
+    第二个值是当前有效的库键集合，用于剔除源分类改版后遗留的旧分类键。
+    """
+    cfg = config.get()
+    picked = [str(x).strip() for x in (cfg.get("vlib_sources") or [])
+              if str(x).strip()]
+    valid_keys = {str(l.get("key") or "") for l in vlib.library_keys()}
+    if not picked:
+        return None, valid_keys
+    return {str(s.get("id") or "") for s in vlib.mapped_sources()}, valid_keys
+
+
+def _clean_grant_sources(sources: list) -> list[str]:
+    """只保留当前启用的片源；已停用 / 已删除的源不再出现在授权里。"""
+    known = {str(s.get("id") or "") for s in config.all_sources()
+             if s.get("enabled")}
+    out: list[str] = []
+    for raw in sources or []:
+        sid = str(raw).strip()
+        if sid == "*" or (sid and sid in known):
+            out.append(sid)
+    return sorted(set(out))
+
+
 async def _acl_payload(request: Request) -> dict:
     """管理页需要的完整视图：状态 + 可选库 + 可选源。
 
@@ -741,11 +807,27 @@ async def _acl_payload(request: Request) -> dict:
         pass
     status = acl.status()
     status["libs"] = vlib.library_keys()
+    # 禁用的源不出现在授权列表里（它既不能搜索也不能播，授权没有意义）；
+    # 重新启用后才会回到列表。历史授权里的停用源也在视图里清掉。
     status["sources"] = [
         {"id": str(s.get("id") or ""), "name": str(s.get("name") or ""),
-         "enabled": bool(s.get("enabled"))}
-        for s in config.all_sources()
+         "enabled": True}
+        for s in config.all_sources() if s.get("enabled")
     ]
+    # 视图里就把陈旧库键 / 已不存在的源清掉：否则管理页会按旧授权算「N 个库」，
+    # 并且把旧键原样提交回来，用户取消的源又被自动补回。
+    valid_src, valid_keys = _grant_lib_scope()
+    grants_view: dict = {}
+    for uid, value in (status.get("grants") or {}).items():
+        if not isinstance(value, dict):
+            continue
+        item = dict(value)
+        if isinstance(item.get("libs"), list):
+            item["libs"] = _prune_grant_libs(item["libs"], valid_src, valid_keys)
+        if isinstance(item.get("sources"), list):
+            item["sources"] = _clean_grant_sources(item["sources"])
+        grants_view[uid] = item
+    status["grants"] = grants_view
     return status
 
 
@@ -817,18 +899,27 @@ async def acl_grant(request: Request):
         entry["sources"] = body.get("sources") or []
     if "online" in body:
         entry["online"] = bool(body.get("online"))
+    # 陈旧库键先清掉：源被移出虚拟库映射/停用后，旧 ``src:<sid>:...`` 键不能
+    # 再参与「勾库自动补源」，否则用户取消的源保存后又会被拉回来。
+    valid_src, valid_keys = _grant_lib_scope()
+    if isinstance(entry.get("libs"), list):
+        entry["libs"] = _prune_grant_libs(entry["libs"], valid_src, valid_keys)
+    if isinstance(entry.get("sources"), list):
+        entry["sources"] = _clean_grant_sources(entry["sources"])
     # 勾了某个源的分类库，就等于允许用这个源。管理页把「库」和「片源」
     # 分成两个维度，只勾库不勾源时 ``libraries()`` 的 provider_allowed 会
     # 判假，表现就是「明明授权了这个库，客户端却看不到」。
     libs = entry.get("libs")
     sources = entry.get("sources")
     if isinstance(libs, list) and isinstance(sources, list) and "*" not in sources:
+        live_ids = ({str(s.get("id") or "") for s in config.enabled_sources()}
+                    if valid_src is None else valid_src)
         extra: list[str] = []
         for key in libs:
             text = str(key)
             if text.startswith("src:") and text.count(":") >= 2:
                 sid = text.split(":")[1]
-                if sid and sid not in sources and sid not in extra:
+                if sid and sid in live_ids and sid not in sources and sid not in extra:
                     extra.append(sid)
         if extra:
             entry["sources"] = sources + extra
@@ -1059,7 +1150,7 @@ async def memory_profile(request: Request):
         "catalog_page_json": _deep_size(catalog.catalog._page_json),
         "catalog_routes": _deep_size(catalog.catalog._routes),
         "catalog_classes": _deep_size(catalog.catalog._classes),
-        "search_cache": _deep_size(cms._CACHE),
+        "search_cache": _deep_size(cms._SRC_CACHE),
         "browse_titles": _deep_size(briefcache._items),
         "play_titles": _deep_size(playcache._items),
         "charts": _deep_size(charts.chart_cache._charts) +
@@ -1069,7 +1160,7 @@ async def memory_profile(request: Request):
         "store_items": len(getattr(store, "_items", {})),
         "store_media": len(getattr(store, "_media", {})),
         "store_episode": len(getattr(store, "_episode", {})),
-        "search_keys": len(cms._CACHE),
+        "search_keys": len(cms._SRC_CACHE),
         "browse": len(briefcache._items),
         "play": len(playcache._items),
     }

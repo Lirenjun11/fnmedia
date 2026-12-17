@@ -38,6 +38,7 @@ export interface Config {
   search_timeout: number;
   search_concurrency: number;
   search_debounce_ms: number;
+  search_cache_ttl: number;
   play_timeout: number;
   online_first: boolean;
   merge_sources: boolean;

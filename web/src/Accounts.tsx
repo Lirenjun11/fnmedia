@@ -560,15 +560,26 @@ export function AccountsPage({ boot, refresh, notify }: Props) {
                   </span>
                 </div>
                 <div className="stack">
+                  {status && status.sources.length === 0 && (
+                    <p className="hint">当前没有启用的片源，请先在「片源配置」启用。</p>
+                  )}
                   {status?.sources.map((src) => (
                     <label key={src.id} className="row" style={{ cursor: 'pointer', gap: 6 }}>
                       <input
                         className="check" type="checkbox"
                         checked={srcOn(src.id)}
                         disabled={!online}
-                        onChange={(e) => setSources((cur) => e.target.checked
-                          ? [...new Set([...cur, src.id])]
-                          : srcExpand(cur).filter((id) => id !== src.id))}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSources((cur) => [...new Set([...cur, src.id])]);
+                            return;
+                          }
+                          // 取消源授权时同步去掉它的虚拟库授权，否则「勾了库
+                          // 就等于勾了源」会在保存时把它又补回来，导致去不掉。
+                          setSources((cur) => srcExpand(cur).filter((id) => id !== src.id));
+                          setLibs((cur) => expandLibs(cur)
+                            .filter((k) => !k.startsWith(`src:${src.id}:`)));
+                        }}
                       />
                       <span>{src.name || src.id}</span>
                       <span className="small">{src.id}</span>

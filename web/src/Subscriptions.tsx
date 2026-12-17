@@ -101,8 +101,9 @@ export default function SubscriptionsPage({ boot, refresh, notify }: Props) {
           但默认停用 —— 脚本是第三方代码，请在「片源配置」确认来源后再手动启用。
         </p>
 
-        <label className="field">订阅 URL</label>
+        <label className="field" htmlFor="sub-url">订阅 URL</label>
         <input
+          id="sub-url"
           type="url"
           value={subUrl}
           placeholder="粘贴你自己持有的配置订阅地址"
@@ -126,8 +127,9 @@ export default function SubscriptionsPage({ boot, refresh, notify }: Props) {
           </label>
         </div>
         <div className="row mt">
-          <label className="field" style={{ margin: 0 }}>更新间隔（小时）</label>
+          <label className="field" htmlFor="sub-interval" style={{ margin: 0 }}>更新间隔（小时）</label>
           <input
+            id="sub-interval"
             type="number" min="1" max="168" value={intervalHours}
             style={{ width: 110 }}
             onChange={(e) => setIntervalHours(Number(e.target.value))}

@@ -29,14 +29,14 @@ def _title(source, title="海棠依旧", lines=True):
 
 class SlowSourceBudgetTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        cms._CACHE.clear()
+        cms.cancel_background()
+        cms._SRC_CACHE.clear()
         cms._INFLIGHT.clear()
-        cms._SLOW_CACHE.clear()
 
     def tearDown(self):
-        cms._CACHE.clear()
+        cms.cancel_background()
+        cms._SRC_CACHE.clear()
         cms._INFLIGHT.clear()
-        cms._SLOW_CACHE.clear()
 
     async def test_py_source_survives_cms_budget(self):
         """Python 源 2.4 秒才回（超过 CMS 的 2 秒预算）也必须进结果。"""
@@ -81,7 +81,6 @@ class SlowSourceBudgetTest(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(cms, "search_source", side_effect=fake_search):
                 await cms.search_all(client, [PY_SRC], "缓存片", timeout=2.5)
-                cms._CACHE.clear()          # 只清整次搜索缓存，保留慢源缓存
                 again = await cms.search_all(client, [PY_SRC], "缓存片", timeout=2.5)
         finally:
             await client.aclose()

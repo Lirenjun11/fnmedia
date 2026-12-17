@@ -196,7 +196,8 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  const hasUpdate = !!updateInfo?.has_update;  const version = boot?.version || '0.0.2.25';
+  const hasUpdate = !!updateInfo?.has_update;
+  const version = boot?.version || '0.0.2.25';
   const current = NAV.find((item) => item.key === page)?.label || '总览';
 
   return (
@@ -213,12 +214,14 @@ export default function App() {
             <div className="brand-sub">飞牛影视扩展</div>
           </div>
         </div>
-        <nav className="nav">
+        <nav className="nav" aria-label="主导航">
           <div className="nav-label">管理</div>
           {NAV.map((item) => (
             <button
               key={item.key}
+              type="button"
               className={`nav-item ${page === item.key ? 'active' : ''}`}
+              aria-current={page === item.key ? 'page' : undefined}
               onClick={() => setPage(item.key)}
             >
               <span className="ico"><Icon name={item.key} /></span>
@@ -228,7 +231,8 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <div>v{version} · 零内置源</div>
+          <span className="foot-status" aria-hidden="true" />
+          <span>v{version} · 零内置源</span>
         </div>
       </aside>
 
@@ -246,10 +250,11 @@ export default function App() {
               alt=""
             />
             <span className="brand-name">fnmedia</span>
+            <span className="mobile-page">{current}</span>
           </div>
           <div className="topbar-actions">
             {hasUpdate && (
-              <button className="update-chip" onClick={() => setPage('about')}>
+              <button type="button" className="update-chip" onClick={() => setPage('about')}>
                 <span className="dot-live" />
                 有新版本 {updateInfo?.latest}
               </button>
@@ -312,7 +317,11 @@ export default function App() {
         </div>
       </div>
 
-      {toast && <div className={`toast ${toast.kind}`}>{toast.message}</div>}
+      {toast && (
+        <div className={`toast ${toast.kind}`} role="status" aria-live="polite">
+          {toast.message}
+        </div>
+      )}
     </div>
   );
 }
@@ -538,7 +547,9 @@ function Overview({ boot, onGo, onGoSources }: {
               <div className="src-mini-row" key={src.id}>
                 <span className={`src-dot ${src.enabled ? 'on' : ''}`} />
                 <span className="src-mini-name">{src.name}</span>
-                <span className="src-mini-kind">{KIND_LABEL[src.kind || 'maccms'] || 'CMS'}</span>
+                <span className="src-mini-kind" data-kind={src.kind || 'maccms'}>
+                  {KIND_LABEL[src.kind || 'maccms'] || 'CMS'}
+                </span>
                 <span className={`src-mini-state ${src.enabled ? 'on' : ''}`}>
                   {src.enabled ? '启用' : '停用'}
                 </span>

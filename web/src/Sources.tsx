@@ -279,8 +279,9 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
 
   const field = (key: keyof typeof form, label: string, placeholder: string) => (
     <div className="grow">
-      <label className="field">{label}</label>
+      <label className="field" htmlFor={`add-${String(key)}`}>{label}</label>
       <input
+        id={`add-${String(key)}`}
         type="text" value={form[key]} placeholder={placeholder}
         onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
       />
@@ -603,15 +604,16 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
               </p>
               <div className="stack">
                 <div>
-                  <label className="field">名称</label>
-                  <input type="text" value={editing.name}
+                  <label className="field" htmlFor="edit-name">名称</label>
+                  <input id="edit-name" type="text" value={editing.name}
                          onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
                 </div>
 
                 {editing.kind === 'drpy' && (
                   <div>
-                    <label className="field">规则内容（var rule = &#123;...&#125;）</label>
+                    <label className="field" htmlFor="edit-rule">规则内容（var rule = &#123;...&#125;）</label>
                     <textarea
+                      id="edit-rule"
                       className="code-editor" rows={14} spellCheck={false}
                       value={editing.rule} disabled={editLoading}
                       placeholder={editLoading ? '正在读取规则…' : "var rule = { title: '', host: 'https://...', ... }"}
@@ -627,8 +629,9 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
 
                 {editing.kind === 'py' && (
                   <div>
-                    <label className="field">源码内容（class Spider）</label>
+                    <label className="field" htmlFor="edit-code">源码内容（class Spider）</label>
                     <textarea
+                      id="edit-code"
                       className="code-editor" rows={14} spellCheck={false}
                       value={editing.code} disabled={editLoading}
                       placeholder={editLoading ? '正在读取源码…' : "class Spider(object): ... 或 home(ctx) / category(...) 简写风格"}
@@ -644,8 +647,8 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
 
                 {editing.kind === 'hongguo' && (
                   <div>
-                    <label className="field">服务地址</label>
-                    <input type="text" value={editing.api}
+                    <label className="field" htmlFor="edit-hg-api">服务地址</label>
+                    <input id="edit-hg-api" type="text" value={editing.api}
                            onChange={(e) => setEditing({ ...editing, api: e.target.value })} />
                     <p className="hint">hongguo-web 的部署地址，例如 http://192.168.1.9:8787</p>
                   </div>
@@ -654,18 +657,18 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                 {(editing.kind === 'maccms' || !editing.kind) && (
                   <>
                     <div>
-                      <label className="field">KEY</label>
-                      <input type="text" value={editing.key}
+                      <label className="field" htmlFor="edit-key">KEY</label>
+                      <input id="edit-key" type="text" value={editing.key}
                              onChange={(e) => setEditing({ ...editing, key: e.target.value })} />
                     </div>
                     <div>
-                      <label className="field">API 地址</label>
-                      <input type="text" value={editing.api}
+                      <label className="field" htmlFor="edit-api">API 地址</label>
+                      <input id="edit-api" type="text" value={editing.api}
                              onChange={(e) => setEditing({ ...editing, api: e.target.value })} />
                     </div>
                     <div>
-                      <label className="field">DETAIL 地址（可选）</label>
-                      <input type="text" value={editing.detail}
+                      <label className="field" htmlFor="edit-detail">DETAIL 地址（可选）</label>
+                      <input id="edit-detail" type="text" value={editing.detail}
                              onChange={(e) => setEditing({ ...editing, detail: e.target.value })} />
                     </div>
                   </>
@@ -720,7 +723,8 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                     />
                     <div className="src-card-title">
                       <span className="src-card-name" title={s.name}>{s.name}</span>
-                      <span className="src-kind" title={kindTip}>{kind}</span>
+                      <span className="src-kind" data-kind={s.kind || 'maccms'}
+                            title={kindTip}>{kind}</span>
                     </div>
                     <span className={`badge ${s.enabled ? 'ok' : 'warn'}`}>
                       {s.enabled ? '启用中' : '已禁用'}

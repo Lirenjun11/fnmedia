@@ -8,6 +8,7 @@ import re
 import time
 import unicodedata
 import urllib.parse
+import weakref
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
@@ -497,26 +498,33 @@ async def search_source(client: httpx.AsyncClient, source: dict,
     return out
 
 
-_CACHE: dict[tuple, tuple[float, list[OnlineTitle]]] = {}
+# 单源搜索结果缓存：key = (源 id, api, 关键词) → (时间, 该源的命中列表)
+# 只缓存「有结果」的源；空结果 / 失败 / 超时的源不写缓存，下次搜同一个词
+# 会继续重试它。这样上一轮缺席的源不会因为整份结果被缓存而永远不再尝试。
+_SRC_CACHE: dict[tuple[str, str, str], tuple[float, list[OnlineTitle]]] = {}
+# 兼容旧名字（清理入口与测试里按「慢源缓存」称呼，实际是同一份单源缓存）
+_SLOW_CACHE = _SRC_CACHE
 _INFLIGHT: dict[tuple, asyncio.Task] = {}
-_CACHE_TTL = 60.0
-# 单次搜索的硬上限（秒）。``search_timeout`` 设成 20 也只是「最多等 20 秒」，
-# 但手机端 10 秒左右就会断开（nginx 记录成 499），等满 20 秒等于必然失败。
-SEARCH_HARD_LIMIT = 6.0
+# 搜索总预算上限（秒），与配置项 search_timeout 的允许范围（0.5–30）一致：
+# 管理页里写的「总预算」就是实际等待时间。到点先把已有结果返回；没回来的源
+# **不取消**，继续在后台跑（见 _BG_TASKS），返回后写进单源缓存，再搜即命中。
+SEARCH_HARD_LIMIT = 30.0
+# 后台慢源的宽限（秒）：本地聚合 CMS 冷查询可能要几十秒才回，后台给足时间。
+SEARCH_BG_LIMIT = 120.0
+# 同时挂在后台的源任务上限，避免反复搜不同关键词把慢请求堆爆。
+_BG_MAX = 48
+_BG_TASKS: dict[tuple[str, str, str], asyncio.Task] = {}
 # store 里同时保留完整分集地址的条目数。800 条带线路要 135MB，
 # 96 条约 16MB；被卸掉的条目仍可按 guid 打开，只是首次播放要补一次详情。
 RICH_MAX = 96
-# 多源结果只缓存几秒，用于吸收 App 重复请求；用户稍后重搜必须重新聚合，
-# 否则慢源/失败源缺失的那份结果会被反复展示。
-_MULTI_CACHE_TTL = 5.0
 # 「慢源」= Python 源（起子进程 + 源站联网）和 drpy 源（自己抓页面）。
 # 实测同一关键词 0.8~3.7 秒波动极大，按 CMS 源的 2 秒预算掐会时不时整轮
 # 缺席——合并卡里少了这个来源的线路，用户看到的就是「同名影片没有某源」。
 _SLOW_BUDGET = 4.0
-# 慢源搜索结果按「源 + 关键词」缓存十分钟：回退重搜很常见，不必每次都等。
+# 命中结果缓存默认十分钟（配置项 search_cache_ttl 可改，0 = 不缓存）；
+# 未命中的源不缓存。
 _SLOW_TTL = 600.0
-_SLOW_MAX = 120
-_SLOW_CACHE: dict[tuple[str, str], tuple[float, list[OnlineTitle]]] = {}
+_SRC_MAX = 200
 
 
 def _slow_source(source: dict | None) -> bool:
@@ -524,104 +532,273 @@ def _slow_source(source: dict | None) -> bool:
     return pysrc.enabled(source) or drpy.enabled(source)
 
 
+def _src_cache_key(source: dict, keyword: str) -> tuple[str, str, str]:
+    return (str(source.get("id") or ""), str(source.get("api") or ""), keyword)
+
+
+def _cache_ttl() -> float:
+    """单源命中缓存的有效期（秒），读配置项 search_cache_ttl；0 = 关闭缓存。"""
+    try:
+        return max(0.0, float(config.get().get("search_cache_ttl", _SLOW_TTL)))
+    except (TypeError, ValueError):
+        return _SLOW_TTL
+
+
+def _cached_source_rows(source: dict, keyword: str) -> list[OnlineTitle] | None:
+    """取某个源上次搜到的命中；没有命中（空 / 失败 / 超时）返回 None 重试。"""
+    ttl = _cache_ttl()
+    if ttl <= 0:
+        return None
+    key = _src_cache_key(source, keyword)
+    hit = _SRC_CACHE.get(key)
+    if not hit:
+        return None
+    if time.monotonic() - hit[0] >= ttl:
+        _SRC_CACHE.pop(key, None)
+        return None
+    return list(hit[1])
+
+
+def _remember_source_rows(source: dict, keyword: str,
+                          rows: list[OnlineTitle]) -> None:
+    """只记有结果的源；空结果不写缓存，下一轮还会再试。"""
+    if not rows or _cache_ttl() <= 0:
+        return
+    _SRC_CACHE[_src_cache_key(source, keyword)] = (time.monotonic(), list(rows))
+    while len(_SRC_CACHE) > _SRC_MAX:
+        _SRC_CACHE.pop(next(iter(_SRC_CACHE)), None)
+
+
+# 明显不是正片的标题：搜索时如果已经有正片命中，这类结果不该占卡片。
+_NOISE_WORDS = ("解说", "预告", "花絮", "片段", "混剪", "速看", "剪辑")
+
+
+def _title_score(title: str, keyword: str) -> int:
+    """标题与关键词的相关度：0 精确 / 1 标题包含关键词 / 2 关键词包含标题 / 3 不相关。
+
+    采集站的搜索是模糊匹配，一个完整片名经常顺带返回上百条无关条目
+    （按单字命中的其他片子、解说视频等）。聚合搜索只合并同名条目，不负责
+    筛掉这些噪声，所以要在聚合前按片名相关性过滤一遍。
+    """
+    nt = _norm_title(title)
+    nk = _norm_title(keyword)
+    if not nt or not nk:
+        return 3
+    noise = any(w in nt and w not in nk for w in _NOISE_WORDS)
+    if nt == nk:
+        score = 0
+    elif nk in nt:
+        score = 1
+    elif nt in nk and len(nt) >= max(2, int(len(nk) * 0.6)):
+        score = 2
+    else:
+        return 3
+    if noise and score <= 1:
+        return 2
+    return score
+
+
+def _pick_relevant(matched: list[OnlineTitle], raw: list[OnlineTitle],
+                   keyword: str) -> list[OnlineTitle]:
+    """只留相关结果；一个相关结果都没有时退回原始结果，避免整页空白。"""
+    best = [t for t in matched if _title_score(t.title, keyword) <= 1]
+    if best:
+        return best
+    if matched:
+        return matched
+    return raw
+
+
 async def _search_one_source(client: httpx.AsyncClient, source: dict,
                              keyword: str, timeout: float) -> list[OnlineTitle]:
-    """单源搜索；慢源额外按「源 + 关键词」缓存十分钟。
-
-    慢源一次要 1~4 秒，用户回退或重复搜同一个词很常见：不缓存的话每次都
-    重吃一遍延迟，而且经常卡在预算边缘被掐掉，合并卡上就少这个来源。
-    """
-    if not _slow_source(source):
-        return await search_source(client, source, keyword, timeout=timeout)
-    key = (str(source.get("id") or ""), keyword)
-    hit = _SLOW_CACHE.get(key)
-    if hit and time.monotonic() - hit[0] < _SLOW_TTL:
-        return list(hit[1])
+    """单源搜索；有结果的源写进单源缓存，空结果 / 失败不缓存。"""
     rows = await search_source(client, source, keyword, timeout=timeout)
-    if rows:
-        _SLOW_CACHE[key] = (time.monotonic(), list(rows))
-        while len(_SLOW_CACHE) > _SLOW_MAX:
-            _SLOW_CACHE.pop(next(iter(_SLOW_CACHE)), None)
+    _remember_source_rows(source, keyword, rows)
     return rows
+
+
+# 每个事件循环一份搜索并发信号量（按配置的「并发上限」建）。
+_SEARCH_SEMS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]]" = (
+    weakref.WeakKeyDictionary())
+
+
+def _search_sem(loop: asyncio.AbstractEventLoop,
+                concurrency: int) -> asyncio.Semaphore:
+    limit = min(max(int(concurrency or 8), 1), 16)
+    got = _SEARCH_SEMS.get(loop)
+    if got is None or got[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _SEARCH_SEMS[loop] = (limit, sem)
+        return sem
+    return got[1]
+
+
+def _prune_bg() -> None:
+    for key in [k for k, t in _BG_TASKS.items() if t.done()]:
+        _BG_TASKS.pop(key, None)
+    while len(_BG_TASKS) >= _BG_MAX:
+        key = next(iter(_BG_TASKS))
+        old = _BG_TASKS.pop(key, None)
+        if old and not old.done():
+            old.cancel()
+
+
+def cancel_background() -> None:
+    """取消所有在途的后台源任务（清缓存 / 测试收尾 / 服务退出）。"""
+    for key in list(_BG_TASKS):
+        task = _BG_TASKS.pop(key, None)
+        if task and not task.done():
+            task.cancel()
+
+
+def _source_task(client: httpx.AsyncClient, source: dict,
+                 keyword: str) -> asyncio.Task:
+    """取得（或创建）「源 + 关键词」的在途搜索任务。
+
+    任务不绑定某一次搜索：本次响应到点后它继续跑，完成后把命中写进
+    _SRC_CACHE；空结果 / 失败不写缓存，下一轮会重新发起。
+    """
+    key = _src_cache_key(source, keyword)
+    task = _BG_TASKS.get(key)
+    if task is not None and not task.done():
+        return task
+    if task is not None:
+        _BG_TASKS.pop(key, None)
+    _prune_bg()
+    name = str(source.get("name") or source.get("id") or "")
+
+    async def run_bg() -> list[OnlineTitle]:
+        started = time.monotonic()
+        # 后台任务不占并发名额：并发上限只约束前台等待，避免慢源后台
+        # 任务把名额占满后新搜索的源请求全部排队、一个结果都出不来。
+        try:
+            rows = await asyncio.wait_for(
+                _search_one_source(client, source, keyword, SEARCH_BG_LIMIT),
+                timeout=SEARCH_BG_LIMIT + 5.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单源失败不影响其它源
+            runtime.log(f"search source failed: {name} {type(exc).__name__}")
+            return []
+        if rows and time.monotonic() - started >= 3.0:
+            runtime.log(f"search slow-src filled: {name} "
+                        f"kw={keyword[:12]} rows={len(rows)}")
+        return rows
+
+    task = asyncio.create_task(run_bg())
+    _BG_TASKS[key] = task
+
+    def _cleanup(done: asyncio.Task) -> None:
+        if _BG_TASKS.get(key) is done:
+            _BG_TASKS.pop(key, None)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 
 async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: str,
                      timeout: float = 2.5, concurrency: int = 8,
-                     enough: int = 120) -> list[OnlineTitle]:
+                     enough: int = 120, background: bool = True) -> list[OnlineTitle]:
     keyword = (keyword or "").strip()
     if not keyword or not sources:
         return []
-    # 缓存必须带上源集合：只按关键词缓存的话，禁用旧源、启用新源后同一
-    # 关键词仍会命中旧源的结果，用户会看到“禁用的源还能播”。
+    # 并发去重键必须带上源集合：只按关键词的话，禁用旧源、启用新源后
+    # 同时发起的搜索会复用旧源的那次任务，用户会看到“禁用的源还能播”。
     sig = tuple(sorted((str(s.get("id") or ""), str(s.get("api") or ""))
                        for s in sources))
-    cache_key = (keyword, sig)
-    ttl = _CACHE_TTL if len(sources) <= 1 else _MULTI_CACHE_TTL
-    hit = _CACHE.get(cache_key)
-    if hit and hit[1] and time.monotonic() - hit[0] < ttl:
-        return hit[1]
-    task = _INFLIGHT.get(cache_key)
+    inflight_key = (keyword, sig)
+    task = _INFLIGHT.get(inflight_key)
     if task and not task.done():
         return await task
 
     async def run() -> list[OnlineTitle]:
-        # 多源时并发至少 8（最多 12）：并发过小会导致排在后面的源在总预算内
-        # 根本轮不到，表现就是「启用的源越多，结果越不全」。
-        sem = asyncio.Semaphore(min(max(concurrency, 8), 12, len(sources)))
         loop = asyncio.get_running_loop()
-        # 单源预算：按配置比例给，但必须留出余量。CMS 源正常 1~3 秒，
-        # 掐太紧（以前是 2 秒封顶）会把主力源切掉，搜索只剩零星几条。
+        # 单源预算：按配置比例给，但必须留出余量。
         per_source = min(max(1.5, timeout * 0.8), SEARCH_HARD_LIMIT)
-        # 慢源（Python / drpy）单独给宽预算：它们本来就要起子进程或抓页面，
-        # 用 CMS 源的预算掐等于「有这部片也搜不到」。慢源在场的这次搜索，
-        # 总预算也要跟着放宽，否则循环先 break，慢源的结果照样拿不到。
         slow_budget = min(max(per_source, _SLOW_BUDGET), SEARCH_HARD_LIMIT)
         has_slow = any(_slow_source(s) for s in sources)
         budget = min(timeout, SEARCH_HARD_LIMIT)
         if has_slow:
             budget = max(budget, min(slow_budget + 0.3, SEARCH_HARD_LIMIT))
-        # 总预算最多 8 秒：手机端 10 秒左右就会放弃请求，等再久也只会变成
-        # nginx 里的 499（用户看到「搜索失败」），不如按预算把已有结果给出去。
+        # 响应到点即返回已有结果；没回来的源交给后台任务继续，不取消。
         deadline = loop.time() + max(0.5, budget)
-        completed = True
         slow_miss: list[str] = []
+        pending_bg: list[str] = []
+
+        sem = _search_sem(loop, concurrency)
 
         async def one(src):
-            limit = slow_budget if _slow_source(src) else per_source
+            # 上一轮有结果的源直接走单源缓存（不联网、不占并发名额）；
+            # 没结果 / 失败 / 超时的源每次都会重新尝试。
+            cached = _cached_source_rows(src, keyword)
+            if cached is not None:
+                return cached
+            name = str(src.get("name") or src.get("id") or "")
+            if not background:
+                # 媒体库绑定等自动搜索：不生成后台任务，到点直接取消。
+                async with sem:
+                    remain = deadline - loop.time()
+                    if remain <= 0:
+                        return []
+                    try:
+                        return await asyncio.wait_for(
+                            _search_one_source(client, src, keyword,
+                                               max(0.5, remain)),
+                            timeout=remain)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - 单源失败不影响其它源
+                        if _slow_source(src):
+                            slow_miss.append(name)
+                        return []
+            task = _source_task(client, src, keyword)
+            # 并发上限只约束前台等待；等待到点/被取消后释放名额，
+            # 后台任务继续跑，不会把后面的搜索堵死。
             async with sem:
+                remain = deadline - loop.time()
+                if remain <= 0:
+                    pending_bg.append(name)
+                    return []
                 try:
-                    # drpy / 红果的搜索自己连着打多页，不吃上面这个 timeout；
-                    # 不额外掐断的话，一个慢源就能把整次搜索拖到十几秒，
-                    # 手机端会先超时断开（nginx 里是一串 499），用户看到
-                    # 「搜索失败」。这里统一按单源预算硬断。
-                    return await asyncio.wait_for(
-                        _search_one_source(client, src, keyword, limit),
-                        timeout=limit + 0.5)
-                except Exception:  # noqa: BLE001 - 单源超时/失败不影响其它源
+                    # shield：到点时只取消等待，不取消后台任务本身；
+                    # 已有在途任务也继续等它（不跳过，避免重搜直接 0 条）。
+                    return await asyncio.wait_for(asyncio.shield(task),
+                                                  timeout=remain)
+                except asyncio.TimeoutError:
+                    pending_bg.append(name)
+                    return []
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - 单源失败不影响其它源
                     if _slow_source(src):
-                        slow_miss.append(str(src.get("name") or src.get("id") or ""))
+                        slow_miss.append(name)
                     return []
 
         tasks = [asyncio.create_task(one(s)) for s in sources]
-        found: list[OnlineTitle] = []
+        matched: list[OnlineTitle] = []
+        raw: list[OnlineTitle] = []
+        # 拿到足够多的「相关」结果就提前收工；不要按原始条数提前 break，
+        # 否则先返回的模糊噪声（120+ 条）会让后面的源来不及贡献真正命中的片名。
+        target = min(enough, 24)
         try:
             for fut in asyncio.as_completed(tasks):
                 remain = deadline - loop.time()
                 if remain <= 0:
-                    completed = False
                     break
                 try:
-                    found.extend(await asyncio.wait_for(fut, timeout=remain))
-                except Exception:  
+                    rows = await asyncio.wait_for(fut, timeout=remain)
+                except Exception:
                     continue
-                if len(found) >= enough:
-                    completed = False
+                raw.extend(rows)
+                matched.extend(t for t in rows
+                               if _title_score(t.title, keyword) < 3)
+                if len(matched) >= target:
                     break
         finally:
             for t in tasks:
                 if not t.done():
-                    completed = False
                     t.cancel()
+        found = _pick_relevant(matched, raw, keyword)
         dedup, seen = [], set()
         for item in found:
             key = (item.provider, item.vod_id)
@@ -629,34 +806,30 @@ async def search_all(client: httpx.AsyncClient, sources: list[dict], keyword: st
                 seen.add(key)
                 dedup.append(item)
         # 精确/包含关键词的结果排前面，减少“搜出来一堆不相关”的观感。
-        norm_kw = _norm_title(keyword)
-        dedup.sort(key=lambda t: (
-            0 if _norm_title(t.title) == norm_kw else
-            1 if norm_kw in _norm_title(t.title) else 2,
-            str(t.provider)))
-        # 只缓存完整轮询到的结果；超时/提前截断的部分结果不落缓存，
-        # 否则用户会在 2 分钟内一直看到同一份不全的结果。
-        if dedup and completed:
-            if len(_CACHE) > 200:
-                _CACHE.clear()
-            _CACHE[cache_key] = (time.monotonic(), dedup)
-        if slow_miss:
-            runtime.log(f"search slow-src miss: {'/'.join(slow_miss)} "
-                        f"kw={keyword[:12]}")
+        dedup.sort(key=lambda t: (_title_score(t.title, keyword), str(t.provider)))
+        # 不再缓存整份聚合结果：命中源已在单源缓存里，缺席的源下一轮会
+        # 继续重试；整份缓存会把「只有 13 条」的残缺结果锁住。
+        if slow_miss or pending_bg:
+            parts = []
+            if slow_miss:
+                parts.append("失败:" + "/".join(slow_miss))
+            if pending_bg:
+                parts.append("后台继续:" + "/".join(pending_bg))
+            runtime.log(f"search miss: {' '.join(parts)} kw={keyword[:12]}")
         return dedup
 
     task = asyncio.create_task(run())
-    _INFLIGHT[cache_key] = task
+    _INFLIGHT[inflight_key] = task
     try:
         return await task
     finally:
-        _INFLIGHT.pop(cache_key, None)
+        _INFLIGHT.pop(inflight_key, None)
 
 
 def clear_cache() -> int:
-    n = len(_CACHE)
-    _CACHE.clear()
-    _SLOW_CACHE.clear()
+    n = len(_SRC_CACHE)
+    _SRC_CACHE.clear()
+    cancel_background()
     return n
 
 

@@ -652,7 +652,7 @@ async def ensure_bound(store: cms.TitleStore, client, guid: str,
                 client, sources, str(meta.get("title") or ""),
                 timeout=float(cfg.get("search_timeout", 2.5)),
                 concurrency=int(cfg.get("search_concurrency", 5)),
-                enough=12)
+                enough=12, background=False)
         except Exception as exc:  # noqa: BLE001 - 搜索失败按未命中处理
             runtime.log(f"vlib bind error: {type(exc).__name__}")
             return None

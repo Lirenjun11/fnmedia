@@ -231,14 +231,14 @@ export default function PreferencesPage({ boot, refresh, notify }: Props) {
         </p>
         <div className="grid">
           <div>
-            <label className="field">API Key（v3）</label>
-            <input type="password" value={tmdbKey} autoComplete="off"
+            <label className="field" htmlFor="tmdb-key">API Key（v3）</label>
+            <input id="tmdb-key" type="password" value={tmdbKey} autoComplete="off"
                    placeholder="32 位十六进制 Key"
                    onChange={(e) => setTmdbKey(e.target.value)} />
           </div>
           <div>
-            <label className="field">出口代理（可选）</label>
-            <input type="text" value={tmdbProxy} autoComplete="off"
+            <label className="field" htmlFor="tmdb-proxy">出口代理（可选）</label>
+            <input id="tmdb-proxy" type="text" value={tmdbProxy} autoComplete="off"
                    placeholder="http://127.0.0.1:7890，留空则先试资源站代理再直连"
                    onChange={(e) => setTmdbProxy(e.target.value)} />
           </div>
