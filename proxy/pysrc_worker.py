@@ -283,7 +283,7 @@ def _install_requests_shim() -> None:
     """没有装 requests 时，用标准库顶一个够用的替身。
 
     TVBox 单文件 py 源几乎都写 ``import requests``，而本项目的运行环境只带
-    fastapi/uvicorn/httpx/selectolax（离线 wheelhouse），不装 requests。
+    fastapi/uvicorn/httpx/selectolax（安装时在线拉取），不装 requests。
     与其为一个 import 去加依赖，不如在这里补一个最小实现：get/post/head、
     Session、Response（text/json/iter_content/raise_for_status）、常用异常。
     """

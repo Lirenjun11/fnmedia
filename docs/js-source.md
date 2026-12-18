@@ -5,7 +5,7 @@
 1. 把 `rule` 这个**对象字面量**解析成 Python dict；
 2. 用 [selectolax](https://github.com/rushter/selectolax) 执行规则里的 HTML/CSS 选择器。
 
-不引入 Node、不内嵌 JS 引擎，因此安装包只多约 1.5 MB（双架构 wheel 都在 `wheelhouse/`）。
+不引入 Node、不内嵌 JS 引擎，只需安装时在线拉取 `selectolax` 这一个轻量依赖；正式包不再内置双架构 wheel。
 
 ## 规则键与实现
 

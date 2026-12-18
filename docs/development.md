@@ -56,14 +56,14 @@ packaging/fpk/     FPK 骨架与 build.sh
 cd web && npm install && npm run build
 cp -a dist/. ../proxy/static/
 
-# FPK（需要 fnpack，macOS 版会放在 .tools/fnpack）
+# FPK（默认不含离线 wheelhouse，安装时需联网装依赖）
 bash packaging/fpk/build.sh --fnpack .tools/fnpack
 
-# 可选：不含离线 Python wheelhouse 的精简包（安装时需联网装依赖）
-bash packaging/fpk/build.sh --slim --fnpack .tools/fnpack
+# 可选：带离线 Python wheelhouse 的完整包（仅用于无外网安装场景）
+bash packaging/fpk/build.sh --with-wheelhouse --fnpack .tools/fnpack
 ```
 
-`wheelhouse/` 提供离线 Python 依赖（fastapi / uvicorn / httpx），是 FPK 体积的主要来源；`--slim` 会去掉它，改由 `deploy/bootstrap_deps.sh` 在线安装。
+正式包默认排除 `wheelhouse/`，由 `deploy/bootstrap_deps.sh` 通过在线镜像安装依赖；项目本身依赖在线片源，所以离线依赖不是默认交付内容。`--with-wheelhouse` 会产出带 `-with-wheelhouse` 后缀的包，体积明显更大，不参与应用内自动更新。旧的 `--slim` 参数保留兼容，行为与默认一致。
 
 应用图标由 `tools/generate_icon.py` 用纯标准库绘制（深墨青圆角方 + 薄荷绿几何 F + 接入圆环），不复用任何第三方或旧项目素材。运行 `python3 tools/generate_icon.py` 会同时生成 FPK 根目录图标、桌面 `app/ui/images/icon_*.png`，以及管理页左上角使用的 `web/public/app-icon.png`。
 

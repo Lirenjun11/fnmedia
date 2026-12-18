@@ -10,11 +10,13 @@ FNPACK_BIN="${FNPACK:-}"
 STAGE="${FPK_DIR}/.build/fpk"
 STAGE_ONLY=0
 OUT_DIR="${REPO_ROOT}/dist"
-SLIM=0
+WITH_WHEELHOUSE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --slim) SLIM=1; shift ;;
+        --with-wheelhouse) WITH_WHEELHOUSE=1; shift ;;
+        # 兼容旧参数：默认已经不含 wheelhouse。
+        --slim) WITH_WHEELHOUSE=0; shift ;;
         --stage-only) STAGE_ONLY=1; STAGE="$2"; shift 2 ;;
         --fnpack) FNPACK_BIN="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
@@ -40,7 +42,7 @@ EXCLUDES=(
     # 按「零内置源」原则一律不进包；运行时需要的代码都在 proxy/ 下。
     --exclude='/*.py' --exclude='/*.js'
 )
-[ "${SLIM}" -eq 1 ] && EXCLUDES+=(--exclude='wheelhouse/')
+[ "${WITH_WHEELHOUSE}" -eq 0 ] && EXCLUDES+=(--exclude='wheelhouse/')
 
 rsync -a --delete "${EXCLUDES[@]}" "${REPO_ROOT}/" "${STAGE}/app/repo/"
 
@@ -52,7 +54,7 @@ cp "${FPK_DIR}/ICON.PNG" "${FPK_DIR}/ICON_256.PNG" "${STAGE}/"
 sed "s/@VERSION@/${VERSION}/" "${FPK_DIR}/manifest.in" > "${STAGE}/manifest"
 chmod +x "${STAGE}"/cmd/*
 
-echo "[fpk] 骨架组装完成: ${STAGE} (version=${VERSION}, slim=${SLIM})"
+echo "[fpk] 骨架组装完成: ${STAGE} (version=${VERSION}, with-wheelhouse=${WITH_WHEELHOUSE})"
 [ "${STAGE_ONLY}" -eq 1 ] && exit 0
 
 if [ -z "${FNPACK_BIN}" ]; then
@@ -76,7 +78,7 @@ BUILT="$(find "${WORK}" "${STAGE}" -maxdepth 2 -name '*.fpk' -print -quit 2>/dev
 
 mkdir -p "${OUT_DIR}"
 SUFFIX=""
-[ "${SLIM}" -eq 1 ] && SUFFIX="-slim"
+[ "${WITH_WHEELHOUSE}" -eq 1 ] && SUFFIX="-with-wheelhouse"
 FINAL="${OUT_DIR}/fnmedia-ext-${VERSION}${SUFFIX}.fpk"
 mv "${BUILT}" "${FINAL}"
 python3 - "${FINAL}" <<'PY'
