@@ -50,8 +50,29 @@ def safe_repo(value) -> str:
 
 def _empty(current: str) -> dict:
     return {"current": current, "latest": "", "has_update": False,
-            "html_url": "", "notes": "", "assets": [], "published_at": "",
-            "error": "", "cached": False}
+            "html_url": "", "notes": "", "assets": [], "pkg": None,
+            "published_at": "", "error": "", "cached": False}
+
+
+def _pkg_asset(assets: list[dict], latest: str = "") -> dict | None:
+    """挑出统一安装包（.fpk）及其同名 .sha256 校验文件。"""
+    picked = None
+    for asset in assets:
+        name = str(asset.get("name") or "")
+        if not name.endswith(".fpk") or "-slim.fpk" in name:
+            continue
+        picked = {"name": name, "url": str(asset.get("url") or ""),
+                  "size": int(asset.get("size") or 0)}
+        if latest and name == f"fnmedia-ext-{latest}.fpk":
+            break
+    if not picked or not picked["url"]:
+        return None
+    for asset in assets:
+        if str(asset.get("name") or "") == picked["name"] + ".sha256":
+            picked["sum_name"] = str(asset.get("name") or "")
+            picked["sum_url"] = str(asset.get("url") or "")
+            break
+    return picked
 
 
 async def _fetch(client: httpx.AsyncClient, repo: str, current: str) -> dict:
@@ -77,8 +98,10 @@ async def _fetch(client: httpx.AsyncClient, repo: str, current: str) -> dict:
         payload["published_at"] = str(data.get("published_at") or "")
         payload["assets"] = [
             {"name": str(asset.get("name") or ""),
-             "url": str(asset.get("browser_download_url") or "")}
-            for asset in (data.get("assets") or [])[:6]]
+             "url": str(asset.get("browser_download_url") or ""),
+             "size": int(asset.get("size") or 0)}
+            for asset in (data.get("assets") or [])[:10]]
+        payload["pkg"] = _pkg_asset(payload["assets"], payload["latest"])
     except Exception:
         payload = _empty(current)
         payload["error"] = "unavailable"

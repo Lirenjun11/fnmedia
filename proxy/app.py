@@ -30,6 +30,7 @@ import drpy
 import fake
 import hls
 import hongguo
+import hotupdate
 import playcache
 import playstate
 import playstate_api
@@ -349,6 +350,8 @@ def _dm_fill_play_subs(payload: dict, request: Request, brief: dict,
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 清理上次热更新可能残留的旧目录（新进程 cwd 已切到新 proxy/）。
+    hotupdate.cleanup_leftovers()
     app.state.up = upstream.make_client(
         os.environ.get("FNOS_MEDIA_UPSTREAM_SOCK", "/var/run/trim_media_upstream.sock"),
         os.environ.get("FNOS_MEDIA_UPSTREAM_URL", ""),

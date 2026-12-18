@@ -969,11 +969,68 @@ export function VirtualLibPage({ boot, refresh, notify }: Props) {
   );
 }
 
-export function AboutPage({ boot, update, checking, onCheck }: Props & {
+export function AboutPage({ boot, update, checking, onCheck, notify }: Props & {
   update: UpdateInfo | null;
   checking: boolean;
   onCheck: () => void;
 }) {
+  const [applying, setApplying] = useState(false);
+  const [stage, setStage] = useState('');
+
+  async function waitForVersion(target: string, seconds = 45): Promise<boolean> {
+    const deadline = Date.now() + seconds * 1000;
+    while (Date.now() < deadline) {
+      try {
+        const data = await api.bootstrap();
+        if (data.version === target) return true;
+      } catch { /* 服务重启期间连接失败，继续等 */ }
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+    return false;
+  }
+
+  async function pollUpdate(target: string) {
+    const deadline = Date.now() + 6 * 60 * 1000;
+    while (Date.now() < deadline) {
+      let st: Awaited<ReturnType<typeof api.updateStatus>> | null = null;
+      try {
+        st = await api.updateStatus();
+      } catch { /* 停服/重启期间请求失败，继续轮询 */ }
+      if (st) {
+        if (st.status === 'error') throw new Error(st.last_error || '更新失败');
+        if (st.status === 'done') {
+          const ver = st.updated_version || target;
+          setStage(`已更新到 v${ver}，正在刷新页面…`);
+          notify(`已更新到 v${ver}`, 'ok');
+          await waitForVersion(ver, 45);
+          location.reload();
+          return;
+        }
+        if (st.status === 'downloading' || st.status === 'installing') {
+          setStage(st.progress || '正在更新…');
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+    throw new Error('更新超时，请稍后刷新页面确认版本');
+  }
+
+  async function doHotUpdate() {
+    if (!update?.has_update || applying) return;
+    setApplying(true);
+    setStage('正在启动更新…');
+    try {
+      const res = await api.applyUpdate();
+      if (!res.started) throw new Error(res.last_error || '更新启动失败');
+      await pollUpdate(res.version || update.latest);
+    } catch (err) {
+      setStage('');
+      setApplying(false);
+      notify(err instanceof Error ? err.message : '热更新失败', 'err');
+    }
+  }
+
+  const pkg = update?.pkg;
   return (
     <>
       <div className="page-head">
@@ -996,7 +1053,7 @@ export function AboutPage({ boot, update, checking, onCheck }: Props & {
       <section className="card">
         <div className="card-title">检查更新</div>
         <div className="row">
-          <button className="btn sm primary" disabled={checking}
+          <button className="btn sm primary" disabled={checking || applying}
                   onClick={onCheck}>
             {checking ? '检查中…' : '检查更新'}
           </button>
@@ -1031,19 +1088,46 @@ export function AboutPage({ boot, update, checking, onCheck }: Props & {
                     <div className="log-box">{update.notes}</div>
                   </>
                 )}
-                {update.html_url && (
-                  <div className="row">
-                    <a className="btn primary sm" href={update.html_url}
-                       target="_blank" rel="noreferrer">
-                      {update.has_update ? '前往下载' : '查看发布页'}
-                    </a>
-                    {update.assets.map((asset) => asset.url && (
-                      <a key={asset.name} className="btn sm" href={asset.url}
-                         target="_blank" rel="noreferrer">
-                        {asset.name}
-                      </a>
-                    ))}
-                  </div>
+                {update.has_update ? (
+                  pkg ? (
+                    <div className="stack">
+                      <div className="row">
+                        <button className="btn primary" disabled={applying}
+                                onClick={() => void doHotUpdate()}>
+                          {applying ? '正在更新…' : `下载并更新到 v${update.latest}`}
+                        </button>
+                        {update.html_url && (
+                          <a className="btn sm" href={update.html_url}
+                             target="_blank" rel="noreferrer">查看发布页</a>
+                        )}
+                        {!!pkg.size && (
+                          <span className="small">
+                            安装包 {(pkg.size / 1048576).toFixed(1)} MB
+                          </span>
+                        )}
+                      </div>
+                      {stage && <div className="hint">{stage}</div>}
+                    </div>
+                  ) : (
+                    <div className="stack">
+                      <span className="small">
+                        该版本未提供安装包，请前往发布页下载。
+                      </span>
+                      {update.html_url && (
+                        <div className="row">
+                          <a className="btn primary sm" href={update.html_url}
+                             target="_blank" rel="noreferrer">前往下载</a>
+                        </div>
+                      )}
+                    </div>
+                  )
+                ) : (
+                  update.html_url && (
+                    <div className="row">
+                      <a className="btn sm" href={update.html_url}
+                         target="_blank" rel="noreferrer">查看发布页</a>
+                    </div>
+                  )
                 )}
               </>
             )}

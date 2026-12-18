@@ -137,8 +137,8 @@ export default function App() {
     } catch {
       setUpdateInfo({
         current: '', latest: '', has_update: false, html_url: '',
-        notes: '', assets: [], published_at: '', error: 'unavailable',
-        cached: false,
+        notes: '', assets: [], pkg: null, published_at: '',
+        error: 'unavailable', cached: false,
       });
     } finally {
       setCheckingUpdate(false);

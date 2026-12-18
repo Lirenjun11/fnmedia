@@ -21,6 +21,7 @@ import danmaku
 import drpy
 import hls
 import hongguo
+import hotupdate
 import playcache
 import pysrc
 import runtime
@@ -198,6 +199,34 @@ async def update_check(request: Request):
         config.get().get("update_repo"), _version(),
         force=request.query_params.get("force") == "1")
     return ok(result)
+
+
+@router.get("/update/status")
+async def update_status(request: Request):
+    """热更新进度：下载中 / 安装中 / 完成 / 失败（重启后从落盘状态恢复）。"""
+    return ok(hotupdate.status())
+
+
+@router.post("/update/apply")
+async def update_apply(request: Request):
+    """下载 release 的 FPK 安装包并自动热更新；立即返回，前端轮询 status。"""
+    guard(request)
+    body = await body_json(request)
+    if body.get("confirm") is not True:
+        return fail("需要在管理页确认后才能执行更新", 403)
+    result = await upcheck.check(
+        config.get().get("update_repo"), _version(), force=True)
+    if result.get("error"):
+        return fail("暂时无法获取更新信息，请稍后重试")
+    if not result.get("has_update"):
+        return fail("当前已是最新版本，无需更新")
+    if not result.get("pkg"):
+        return fail("该版本未提供安装包，请前往发布页下载")
+    try:
+        started = await hotupdate.start_update(result)
+    except hotupdate.HotUpdateError as exc:
+        return fail(str(exc))
+    return ok(started)
 
 
 @router.get("/bootstrap")

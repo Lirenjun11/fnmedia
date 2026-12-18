@@ -257,13 +257,36 @@ export interface Bootstrap {
   acl: AclSummary;
 }
 
+export interface UpdatePackage {
+  name: string;
+  url: string;
+  size: number;
+  sum_name?: string;
+  sum_url?: string;
+}
+
+export interface UpdateStatus {
+  status: 'idle' | 'downloading' | 'installing' | 'done' | 'error';
+  progress: string;
+  version: string;
+  previous: string;
+  updated_version: string;
+  last_error: string;
+  finished_at: number;
+}
+
+export interface UpdateApplyResult extends UpdateStatus {
+  started: boolean;
+}
+
 export interface UpdateInfo {
   current: string;
   latest: string;
   has_update: boolean;
   html_url: string;
   notes: string;
-  assets: { name: string; url: string }[];
+  assets: { name: string; url: string; size?: number }[];
+  pkg?: UpdatePackage | null;
   published_at: string;
   error: string;
   cached: boolean;
@@ -449,6 +472,11 @@ export const api = {
     request<AclProbe['discover']>('/v/api/ext/acl/discover', json('POST', {})),
   checkUpdate: (force = false) =>
     request<UpdateInfo>(`/v/api/ext/update/check${force ? '?force=1' : ''}`),
+  // 下载 FPK 并自动热更新：立即返回，轮询 updateStatus 看进度，完成后自动刷新。
+  applyUpdate: () =>
+    request<UpdateApplyResult>('/v/api/ext/update/apply',
+      json('POST', { confirm: true })),
+  updateStatus: () => request<UpdateStatus>('/v/api/ext/update/status'),
   danmakuStatus: () => request<DanmakuStatus>('/v/api/ext/danmaku/status'),
   // 安装是几分钟的活：立刻返回，进度轮询 status 的 progress。
   danmakuInstall: () =>
