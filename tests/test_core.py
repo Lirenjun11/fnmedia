@@ -192,6 +192,14 @@ class FakeTest(unittest.TestCase):
         self.assertEqual(
             fake.line_display({"provider_name": "本地"}, "网络：lzm3u8"),
             "网络：量子")
+        self.assertEqual(fake.line_label("lzm3u8 原声"), "量子 原声")
+        self.assertEqual(fake.line_label("ffm3u8 HD"), "非凡 HD")
+        self.assertEqual(
+            fake.line_display({"provider_name": "本地"}, "lzm3u8 原声"),
+            "本地：量子 原声")
+        self.assertEqual(
+            fake.line_display({"provider_name": "本地"}, "网络：ffm3u8 HD"),
+            "网络：非凡 HD")
 
     def test_poster_path_uses_short_prefix(self):
         path = fake.poster_path("https://img.invalid/p.jpg")

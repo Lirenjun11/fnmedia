@@ -229,6 +229,7 @@ class AppContractTest(unittest.TestCase):
                 auto_master = client.get(auto["play_link"])
             self.assertEqual(auto_master.text.count("#EXT-X-STREAM-INF"), 1)
             self.assertIn("main.m3u8?line=0&index=1", auto_master.text)
+            self.assertIn("&auto=1", auto_master.text)
 
     def test_share_page_treated_as_hls(self):
         import cms as cms_mod
@@ -632,6 +633,8 @@ class AppContractTest(unittest.TestCase):
             brief = appmod.app.state.store.remember([title])[0]
             mg = fake.media_guid(brief["guid"])
             with patch.object(hls, "ensure_public_target", new=lambda u: u), \
+                    patch.object(appmod, "_probe_first_segment",
+                                 new=AsyncMock(return_value=True)), \
                     patch.object(hls, "fetch_playlist", new=fake_fetch):
                 resp = client.get(f"/v/media/online/{mg}/main.m3u8?line=0&index=0")
             self.assertEqual(resp.status_code, 200)
@@ -714,6 +717,8 @@ class AppContractTest(unittest.TestCase):
             mg = fake.media_guid(guid)
             with patch.object(config, "get", return_value=cfg), \
                     patch.object(hls, "ensure_public_target", new=lambda u: u), \
+                    patch.object(appmod, "_probe_first_segment",
+                                 new=AsyncMock(return_value=True)), \
                     patch.object(hls, "fetch_playlist", new=mock):
                 resp = client.get(f"/v/media/online/{mg}/main.m3u8?line=0&index=0")
             self.assertEqual(resp.status_code, 200)
@@ -768,17 +773,153 @@ class AppContractTest(unittest.TestCase):
         ok = ("#EXTM3U\n#EXTINF:1.0,\ns.ts\n",
               "https://b.invalid/1.m3u8",
               {"width": 0, "height": 0, "bandwidth": 0})
-        mock = AsyncMock(side_effect=[Exception("boom"), ok])
+
+        async def mock(_client, url, timeout=3.0):
+            if "a.invalid" in url:
+                raise ValueError("boom")
+            return ok
+
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([title])[0]
+            guid = brief["guid"]
+            mg = fake.media_guid(guid)
+            with patch.object(hls, "ensure_public_target", new=lambda u: u), \
+                    patch.object(appmod, "_probe_first_segment",
+                                 new=AsyncMock(return_value=True)), \
+                    patch.object(hls, "fetch_playlist", new=mock):
+                resp = client.get(
+                    f"/v/media/online/{mg}/main.m3u8?line=0&index=0&auto=1")
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn((guid, 0), appmod._BAD_LINES)
+                # 竞速选中的备用线路要写进缓存，后续请求（含显式换线）直接用。
+                self.assertIsNotNone(hls.get_playlist_text((guid, 1, 0)))
+        appmod._BAD_LINES.clear()
+
+    def test_auto_race_reaches_fifth_line(self):
+        """未显式选线（auto=1）时并发竞速最多看 5 条线路：前 4 条挂、第 5 条好也要播。
+
+        修复前：main.m3u8 把「带 line 参数」当显式选线、且顺序换线上限 2 条，
+        聚合站第一条线路失效时整片 502。
+        """
+        import cms as cms_mod
+        import fake
+        lines = {name: [cms_mod.Episode("正片", f"https://{name}.invalid/1.m3u8")]
+                 for name in ("l0", "l1", "l2", "l3", "l4")}
+        title = cms_mod.OnlineTitle(
+            provider="s_1", vod_id="103", title="五线竞速", type_name="电影",
+            lines=lines)
+        seen = []
+
+        async def mock(_client, url, timeout=3.0):
+            seen.append(url.split("//")[1].split(".")[0])
+            if "l4.invalid" not in url:
+                raise ValueError("dead")
+            return ("#EXTM3U\n#EXTINF:1.0,\ns.ts\n", url,
+                    {"width": 0, "height": 0, "bandwidth": 0})
+
         with TestClient(appmod.app) as client:
             client.get("/v/online-admin")
             brief = appmod.app.state.store.remember([title])[0]
             mg = fake.media_guid(brief["guid"])
             with patch.object(hls, "ensure_public_target", new=lambda u: u), \
+                    patch.object(appmod, "_probe_first_segment",
+                                 new=AsyncMock(return_value=True)), \
                     patch.object(hls, "fetch_playlist", new=mock):
                 resp = client.get(
                     f"/v/media/online/{mg}/main.m3u8?line=0&index=0&auto=1")
-            self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("l4", seen)
+                # 同一集再次起播：继承上次选中的第 5 条线路的缓存，不再重复竞速。
+                count = len(seen)
+                again = client.get(
+                    f"/v/media/online/{mg}/main.m3u8?line=0&index=0&auto=1")
+                self.assertEqual(again.status_code, 200)
+                self.assertEqual(len(seen), count)
         appmod._BAD_LINES.clear()
+        appmod._AUTO_LINE.clear()
+
+    def test_dead_first_segment_fails_over(self):
+        """清单 200 但首片探测失败：自动剔除该线路并换到下一条可用线路。"""
+        import cms as cms_mod
+        import fake
+        title = cms_mod.OnlineTitle(
+            provider="s_1", vod_id="104", title="首片死", type_name="电影",
+            lines={"bad": [cms_mod.Episode("正片", "https://bad.invalid/1.m3u8")],
+                   "good": [cms_mod.Episode("正片", "https://good.invalid/1.m3u8")]})
+
+        async def mock(_client, url, timeout=3.0):
+            name = url.split("//")[1].split(".")[0]
+            return (f"#EXTM3U\n#EXTINF:1.0,\nhttps://cdn.invalid/{name}.ts\n",
+                    url, {"width": 0, "height": 0, "bandwidth": 0})
+
+        async def probe(_client, text, base):
+            return "bad.ts" not in text
+
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([title])[0]
+            guid = brief["guid"]
+            mg = fake.media_guid(guid)
+            with patch.object(hls, "ensure_public_target", new=lambda u: u), \
+                    patch.object(appmod, "_probe_first_segment", new=probe), \
+                    patch.object(hls, "fetch_playlist", new=mock):
+                resp = client.get(
+                    f"/v/media/online/{mg}/main.m3u8?line=0&index=0&auto=1")
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn((guid, 0), appmod._BAD_LINES)
+                self.assertIsNotNone(hls.get_playlist_text((guid, 1, 0)))
+        appmod._BAD_LINES.clear()
+
+    def test_explicit_line_keeps_single_line_path(self):
+        """显式选线（播放器换线，不带 auto）不并发竞速，只抓用户选的那条。"""
+        import cms as cms_mod
+        import fake
+        title = cms_mod.OnlineTitle(
+            provider="s_1", vod_id="105", title="显式选线", type_name="电影",
+            lines={"a": [cms_mod.Episode("正片", "https://a.invalid/1.m3u8")],
+                   "b": [cms_mod.Episode("正片", "https://b.invalid/1.m3u8")]})
+        seen = []
+
+        async def mock(_client, url, timeout=3.0):
+            seen.append(url.split("//")[1].split(".")[0])
+            return ("#EXTM3U\n#EXTINF:1.0,\ns.ts\n", url,
+                    {"width": 0, "height": 0, "bandwidth": 0})
+
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([title])[0]
+            mg = fake.media_guid(brief["guid"])
+            with patch.object(hls, "ensure_public_target", new=lambda u: u), \
+                    patch.object(appmod, "_probe_first_segment",
+                                 new=AsyncMock(return_value=True)), \
+                    patch.object(hls, "fetch_playlist", new=mock):
+                resp = client.get(
+                    f"/v/media/online/{mg}/main.m3u8?line=1&index=0")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(seen, ["b"])
+        appmod._BAD_LINES.clear()
+
+    def test_range_play_link_keeps_auto(self):
+        """App 带默认 play_link（line=0&auto=1）起播时不能被当成显式选 line=0。"""
+        import cms as cms_mod
+        import fake
+        title = cms_mod.OnlineTitle(
+            provider="s_1", vod_id="107", title="自动起播", type_name="电影",
+            lines={"a": [cms_mod.Episode("正片", "https://a.invalid/1.m3u8")],
+                   "b": [cms_mod.Episode("正片", "https://b.invalid/1.m3u8")]})
+        with TestClient(appmod.app) as client:
+            client.get("/v/online-admin")
+            brief = appmod.app.state.store.remember([title])[0]
+            mg = fake.media_guid(brief["guid"])
+            played = client.post("/v/api/v1/play/play",
+                                 json={"media_guid": mg}).json()["data"]
+            self.assertIn("auto=1", played["play_link"])
+            range_resp = client.get(f"/v/api/v1/media/range/{mg}",
+                                    headers={"Play-Link": played["play_link"]},
+                                    follow_redirects=False)
+            self.assertEqual(range_resp.status_code, 302)
+            self.assertIn("auto=1", range_resp.headers.get("location", ""))
 
 
 class HlsTest(unittest.TestCase):

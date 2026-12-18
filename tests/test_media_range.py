@@ -155,7 +155,10 @@ class MediaRangeTest(unittest.TestCase):
         self.assertNotIn("x-fnmedia-placeholder", resp.headers)
         self.assertNotIn("_placeholder/placeholder.ts", resp.text)
         self.assertTrue(resp.text.startswith("#EXTM3U"))
-        self.assertIn("/v/media/online/seg?u=", resp.text)
+        # 起播归到并发竞速分支（清单 + 首片探测都通过才选中），iOS 下发
+        # 短 id 分片地址（与 test_new_ios_gets_playlist_without_redirect 一致）。
+        self.assertRegex(resp.text, r"/v/media/online/seg/[0-9a-f]{16}\.ts")
+        self.assertNotIn("_placeholder", resp.text)
 
     def test_play_link_stays_relative(self):
         ua = ("1.13.0 (com.trim.media.ios; build:1130000; "

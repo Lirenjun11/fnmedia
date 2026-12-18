@@ -554,7 +554,18 @@ _LINE_LABELS = {
 
 
 def line_label(name: str) -> str:
-    return _LINE_LABELS.get(str(name).lower(), str(name))
+    raw = str(name or "")
+    mapped = _LINE_LABELS.get(raw.lower())
+    if mapped:
+        return mapped
+    # CMS 拆出的变体线路名是「线路标识 + 空格 + 画质/音轨」，
+    # 如 lzm3u8 原声 / ffm3u8 HD；先映射基础线路名，再拼回后缀。
+    m = re.match(r"^([A-Za-z0-9]+)([\s\-·]+)(.+)$", raw)
+    if m:
+        mapped = _LINE_LABELS.get(m.group(1).lower())
+        if mapped:
+            return f"{mapped}{m.group(2)}{m.group(3)}"
+    return raw
 
 
 def line_display(b: dict, name: str) -> str:

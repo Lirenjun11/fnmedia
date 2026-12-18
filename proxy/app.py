@@ -7,7 +7,7 @@ import html as html_lib
 import json
 import os
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlparse, urlsplit
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -487,7 +487,9 @@ async def _passthrough_stream(request: Request):
 
 _BAD_LINES: dict = {}
 _BAD_TTL = 600.0
-_FAILOVER_ATTEMPTS = 3
+# 聚合站常带 9~15 条线路，前 3 条同时失效并不罕见：并发竞速/顺序换线
+# 都按这个上限展开（单次起播最多看 5 条线路）。
+_FAILOVER_ATTEMPTS = 5
 
 
 def _bad_lines(guid: str) -> set:
@@ -500,6 +502,35 @@ def _bad_lines(guid: str) -> set:
 
 def _mark_bad_line(guid: str, line: int) -> None:
     _BAD_LINES[(guid, line)] = time.monotonic()
+
+
+# 自动竞速/换线选中的线路，(guid, index) -> (line, 记录时间)。
+# 同一集再次起播直接用这条线的清单缓存，不用再陪第一条慢/死线路等超时。
+_AUTO_LINE: dict = {}
+_AUTO_LINE_TTL = 1800.0
+
+
+def _remember_auto_line(guid: str, index: int, line: int) -> None:
+    now = time.monotonic()
+    _AUTO_LINE[(guid, index)] = (line, now)
+    if len(_AUTO_LINE) > 400:
+        for key, (_, ts) in list(_AUTO_LINE.items()):
+            if now - ts > _AUTO_LINE_TTL:
+                _AUTO_LINE.pop(key, None)
+
+
+def _cached_auto_line(guid: str, index: int, line: int,
+                      bad: set) -> int | None:
+    hit = _AUTO_LINE.get((guid, index))
+    if not hit:
+        return None
+    attempt, ts = hit
+    if attempt == line or attempt in bad:
+        return None
+    if time.monotonic() - ts > _AUTO_LINE_TTL:
+        _AUTO_LINE.pop((guid, index), None)
+        return None
+    return attempt
 
 
 def _ordered_lines(brief: dict, start: int, bad: set) -> list[int]:
@@ -519,11 +550,71 @@ def _ordered_lines(brief: dict, start: int, bad: set) -> list[int]:
     return order
 
 
+def _first_segment_url(text: str, base: str) -> str:
+    """清单里的第一个媒体 URI（主清单时是最高带宽变体地址）。"""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            return urljoin(base, line)
+    return ""
+
+
+_PROBE_TIMEOUT = 1.0
+
+
+async def _probe_first_segment(client, text: str, base: str,
+                               timeout: float = _PROBE_TIMEOUT) -> bool:
+    """首片探测：挡掉「清单能抓、分片全死」的线路。
+
+    聚合源常把 m3u8 缓存在一个域名、分片却在另一个域名上（分片 403/404/
+    超时）；只看清单会误判可用，起播后播放器一直转圈。这里发一次小的
+    Range GET 只看状态码、不读内容。原则是「明确死才剔除、慢放行」：
+    探测超时不算死（慢源首片 TTFB 高，误杀会把可播线路踢掉），只有
+    4xx/5xx 才判死。红果流按来源限流严格，跳过探测保持原行为。
+    """
+    target = _first_segment_url(text, base)
+    if not target:
+        return False
+    if hongguo.STREAM_MARK in target:
+        return True
+    try:
+        url = hls.ensure_public_target(target)
+        parsed = urlparse(url)
+        req = client.build_request(
+            "GET", url,
+            headers={"User-Agent": hls._UA, "Range": "bytes=0-1023",
+                     "Referer": f"{parsed.scheme}://{parsed.netloc}/"})
+    except Exception:  # noqa: BLE001 - 目标被拦截/地址非法按不可用处理
+        return False
+    try:
+        resp = await client.send(req, stream=True)
+    except httpx.TimeoutException:
+        # 首片只是慢：放行，交给播放器正常起播/缓冲，别误杀整条线路。
+        return True
+    except Exception:  # noqa: BLE001 - DNS/连接失败等明确不可达
+        return False
+    try:
+        status = resp.status_code
+    finally:
+        await resp.aclose()
+    return status < 400 or status == 429
+
+
 async def _race_lines(client, brief: dict, guid: str, index: int,
                       start: int, budget: float):
     candidates = _ordered_lines(brief, start, _bad_lines(guid))
     task_line = {}
     tasks = []
+
+    async def fetch_verified(playlist_url: str):
+        text, base, meta = await hls.fetch_playlist(
+            client, playlist_url, timeout=budget)
+        # 清单拿到还不够：分片全部 403/404 的线路必须剔除，否则竞速会
+        # 选中一条“最快但播不了”的线，用户照样卡在转圈。
+        if not await _probe_first_segment(client, text, base):
+            raise ValueError("first segment unreachable")
+        return text, base, meta
+
     for line in candidates:
         picked = _pick(brief, line, index)
         if not picked:
@@ -534,8 +625,7 @@ async def _race_lines(client, brief: dict, guid: str, index: int,
         except ValueError:
             _mark_bad_line(guid, line)
             continue
-        task = asyncio.create_task(
-            hls.fetch_playlist(client, url, timeout=budget))
+        task = asyncio.create_task(fetch_verified(url))
         task_line[task] = line
         tasks.append(task)
     if not tasks:
@@ -554,9 +644,11 @@ async def _race_lines(client, brief: dict, guid: str, index: int,
             if task.cancelled() or task.exception():
                 _mark_bad_line(guid, line)
                 continue
-            text, base, meta = task.result()
-            winner = (line, text, base, meta)
-            break
+            if winner is None:
+                text, base, meta = task.result()
+                winner = (line, text, base, meta)
+            # 不 break：同一批完成的失败线路也要标记，否则 set 迭代顺序
+            # 随机决定坏线是否被记住，下次起播还会再撞一次。
     for task in tasks:
         if task.done() and not task.cancelled():
             task.exception()
@@ -1812,7 +1904,13 @@ def _video_guid_for(guid: str, index: int, mg: str) -> str:
 
 
 def _range_selection(request: Request, brief: dict) -> tuple[int, bool]:
-    """原生播放器切清晰度会带 Play-Link 或 line/bitrate 回到 Range 接口。"""
+    """原生播放器切清晰度会带 Play-Link 或 line/bitrate 回到 Range 接口。
+
+    未显式选线的起播 play_link 同时带 ``line=0`` 与 ``auto=1``：不能把其中的
+    line 当成用户手动选线，否则 media/range 的 302 会丢掉 auto 语义、进入
+    main.m3u8 后只剩单线顺序换线（首线路失效要白等超时）。这里只有带
+    bitrate / direct_link_quality_index，或 line 且不带 auto，才算显式选线。
+    """
     names = brief.get("line_names") or []
     link = request.query_params.get("playlink") or \
         request.headers.get("Play-Link", "")
@@ -1822,7 +1920,7 @@ def _range_selection(request: Request, brief: dict) -> tuple[int, bool]:
             parsed = parse_qs(urlsplit(link).query)
         except ValueError:
             parsed = {}
-        for key in ("line", "bitrate", "direct_link_quality_index"):
+        for key in ("line", "bitrate", "direct_link_quality_index", "auto"):
             if key in parsed and key not in params:
                 params[key] = parsed[key][0]
     # 客户端可能把新的 bitrate 追加到旧 play_link 上，优先于残留的 line。
@@ -1840,7 +1938,7 @@ def _range_selection(request: Request, brief: dict) -> tuple[int, bool]:
     if params.get("line"):
         found = _clamp_line(params["line"], names, brief)
         if found is not None:
-            return found, True
+            return found, str(params.get("auto") or "") != "1"
     return 0, False
 
 
@@ -2291,10 +2389,9 @@ async def play_play(request: Request):
         return _err("该线路暂时无法获取播放地址", 404)
     is_hls = not _is_direct_media(url)
     suffix = "preset.m3u8" if is_hls else "direct"
-    if is_hls:
-        # App 拿到 play_link 后立刻请求 preset；这里抢在它前面把清单预热好
-        # （play/info 只预热第 0 线，手动选线时那条线是冷的，慢源现场抓 5s+
-        # 会撞上播放器 ~5s 的清单超时，表现为拿到清单前就 quit、0 分片请求）。
+    if is_hls and explicit:
+        # 显式选线（播放器里手动换线）先把该线路清单预热好；未显式选线时
+        # main.m3u8 会并发竞速（_race_lines），这里不再单线预抓一遍。
         # 缓存命中时这是空操作。
         _warm_playlist_task(request, brief, guid, index, line)
     else:
@@ -2378,6 +2475,9 @@ async def preset_m3u8(mg: str, request: Request):
         scope = dict(request.scope)
         scope["path"] = f"{ONLINE}/{mg}/main.m3u8"
         q = f"line={line}&index={index}&ph=1"
+        if request.query_params.get("auto") == "1":
+            # auto 语义必须带到 main：否则未显式选线的竞速会被丢掉。
+            q += "&auto=1"
         start = request.query_params.get("start")
         if start:
             q += f"&start={start}"
@@ -2392,8 +2492,10 @@ async def preset_m3u8(mg: str, request: Request):
         return resp
 
     # 与 media/range/main 共用同一个单飞预热任务：避免 preset 与 main 各自
-    # 再抓一次清单，冷启动最多只等一次。
-    selected = _warm_playlist_task(request, brief, guid, index, line)
+    # 再抓一次清单，冷启动最多只等一次。未显式选线（auto=1）时把时间预算
+    # 让给 main 的并发竞速——首线路失效时这里等 2s 会把播放器拖超时。
+    selected = None if request.query_params.get("auto") == "1" \
+        else _warm_playlist_task(request, brief, guid, index, line)
     if selected is not None:
         try:
             await asyncio.wait_for(asyncio.shield(selected),
@@ -2412,6 +2514,8 @@ async def preset_m3u8(mg: str, request: Request):
     # media/range 地址为基准解析相对 URI，写成 main.m3u8 会变成
     # /v/api/v1/media/range/main.m3u8（错误路径）。
     main_uri = f"{ONLINE}/{mg}/main.m3u8?line={line}&index={index}"
+    if request.query_params.get("auto") == "1":
+        main_uri += "&auto=1"
     try:
         start = int(float(request.query_params.get("start") or 0))
     except ValueError:
@@ -2603,30 +2707,44 @@ async def main_m3u8(mg: str, request: Request):
     # iOS 1.13 对 EXT-X-START 兼容有问题（续播拿到就卡死）：start>0 时改用
     # 裁剪清单实现续播；start=0 时裁剪是空操作，起播清单与原来完全一致。
     slice_start = _is_ios(request)
-    # 带显式 line 的 auto=1 来自 media/range（App 起播）：直接用该线路，
-    # 不再竞速所有候选。竞速会给慢源叠加最多 3s，也可能选中“清单快但分片死”
-    # 的线路，表现就是部分影片一直加载。
-    auto_start = (request.query_params.get("auto") == "1"
-                  and not request.query_params.get("line"))
-    if not auto_start:
+    # auto=1 表示客户端没有显式选线（play/play 默认、media/range、preset
+    # 下发）：并发竞速前几条线路，清单与首片都通的最快者胜出。显式选线
+    # （播放器里手动换线，不带 auto）尊重用户选择，先查缓存再顺序换线。
+    # 注意 play/play 的默认链接同时也带 line=0，不能把「有 line」当显式选线，
+    # 否则竞速永远不生效、第一条线路失效整片就播不了。
+    auto_start = request.query_params.get("auto") == "1"
+    bad_now = _bad_lines(guid)
+    cached = None
+    if not auto_start or line not in bad_now:
         cached = hls.get_playlist_text((guid, line, index))
-        if cached:
-            text, base, meta = cached
-            return hls.playlist_response(text, base, SEG_PREFIX,
-                                         f"{ONLINE}/variant",
-                                         hls.is_master(text),
-                                         hls.can_decrypt(),
-                                         start_offset=start_offset,
-                                         short_segs=_is_ios(request),
-                                         slice_start=slice_start)
+    if cached is None and auto_start:
+        # 上次（同一集）自动选中的线路若还在缓存里，直接继承它：
+        # 省掉每次起播再陪第一条慢/死线路等一轮竞速的时间。
+        pref = _cached_auto_line(guid, index, line, bad_now)
+        if pref is not None:
+            cached = hls.get_playlist_text((guid, pref, index))
+            if cached:
+                line = pref
+    if cached:
+        text, base, meta = cached
+        return hls.playlist_response(text, base, SEG_PREFIX,
+                                     f"{ONLINE}/variant",
+                                     hls.is_master(text),
+                                     hls.can_decrypt(),
+                                     start_offset=start_offset,
+                                     short_segs=_is_ios(request),
+                                     slice_start=slice_start)
     if auto_start and config.get().get("auto_best_source", True):
+        # 4s 预算：可用慢源（清单 1.5~2.5s + 首片探测）也要能被竞速选中；
+        # 预算过短会让慢源一直输、转入串行换线重新抓一遍，耗时翻倍。
         winner = await _race_lines(request.app.state.src, brief, guid, index,
-                                   line, 3.0)
+                                   line, 4.0)
         if winner:
             attempt, text, base, meta = winner
             hls.remember_playlist_text((guid, attempt, index), text, base, meta)
             hls.remember_playlist_meta((guid, attempt, index), meta)
             hls.remember_playlist_meta((guid, line, index), meta)
+            _remember_auto_line(guid, index, attempt)
             if attempt != line:
                 runtime.log(f"prefer: {brief.get('title', '')[:40]} "
                             f"line {line} -> {attempt}")
@@ -2637,6 +2755,13 @@ async def main_m3u8(mg: str, request: Request):
                                          start_offset=start_offset,
                                          short_segs=_is_ios(request),
                                          slice_start=slice_start)
+        # 竞速没捡到可用线路：起始线路若已判死，后续等待/换线从下一个候选
+        # 开始（ph 分支与下方 while 都会用到 line）。
+        if line in _bad_lines(guid):
+            order = [a for a in _ordered_lines(brief, line, _bad_lines(guid))
+                     if a != line]
+            if order:
+                line = order[0]
     if request.query_params.get("ph") == "1":
         # iOS media/range 专用：绝不下发占位清单——1.13 的 fncache 会把这份
         # 直播式假清单缓存成该条目的播放会话，之后整部片只转圈（实测）。
@@ -2663,7 +2788,7 @@ async def main_m3u8(mg: str, request: Request):
 
     last_error = ""
     tried = set()
-    while len(tried) < 2:
+    while len(tried) < _FAILOVER_ATTEMPTS:
         bad = _bad_lines(guid) | tried
         attempts = [a for a in _ordered_lines(brief, line, bad) if a not in tried]
         if not attempts:
@@ -2692,9 +2817,15 @@ async def main_m3u8(mg: str, request: Request):
                 last_error = type(exc).__name__
                 _mark_bad_line(guid, attempt)
                 continue
+            if not await _probe_first_segment(
+                    request.app.state.src, text, base):
+                last_error = "first_segment"
+                _mark_bad_line(guid, attempt)
+                continue
             hls.remember_playlist_text((guid, attempt, index), text, base, meta)
             hls.remember_playlist_meta((guid, attempt, index), meta)
             hls.remember_playlist_meta((guid, line, index), meta)
+            _remember_auto_line(guid, index, attempt)
             if attempt != line:
                 runtime.log(f"failover: {brief.get('title', '')[:40]} "
                             f"line {line} -> {attempt} ({last_error})")
