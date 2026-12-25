@@ -546,6 +546,55 @@ input[type=checkbox].check:focus-visible { outline: 2px solid var(--brand); outl
 }
 .modal-actions .small { margin-right: auto; }
 
+/* NAS 文件选择 */
+.nas-picker { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+.nas-pathbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.nas-path-input {
+  flex: 1; min-width: 180px; margin-top: 0 !important;
+  font-family: var(--mono); font-size: 12px;
+}
+.nas-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+.nas-roots .btn.active {
+  background: var(--brand-soft);
+  border-color: rgba(87, 114, 91, .45);
+  color: var(--brand-strong);
+}
+.nas-list {
+  border: 1px solid var(--line); border-radius: 12px;
+  background: rgba(255, 255, 255, .42);
+  max-height: min(46vh, 360px); overflow: auto;
+}
+:root[data-theme='dark'] .nas-list { background: rgba(255, 255, 255, .035); }
+.nas-row {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px;
+  padding: 9px 12px; border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--text); text-align: left;
+  cursor: pointer; font-size: 13px;
+}
+.nas-row:last-child { border-bottom: 0; }
+.nas-row:hover:not(:disabled) { background: var(--brand-soft); }
+.nas-row:disabled { opacity: .65; cursor: default; }
+.nas-ico {
+  width: 20px; height: 20px; flex: none;
+  display: grid; place-items: center; color: var(--muted);
+}
+.nas-ico svg {
+  fill: none; stroke: currentColor; stroke-width: 1.5;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.nas-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nas-meta { flex: none; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.nas-empty { padding: 32px 16px; text-align: center; font-size: 13px; color: var(--muted); }
+.nas-error {
+  padding: 9px 12px; border-radius: 9px;
+  background: rgba(183, 110, 121, .12); border: 1px solid rgba(183, 110, 121, .28);
+  color: var(--rose); font-size: 12.5px;
+}
+.nas-current {
+  font-size: 11.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 /* ---------- 数据卡片 / 徽标 ---------- */
 .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .stat {

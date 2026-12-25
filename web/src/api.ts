@@ -25,6 +25,29 @@ export interface ProbeResult {
   error?: string;
 }
 
+export interface NasEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export interface NasListing {
+  path: string;
+  parent: string;
+  roots: string[];
+  entries: NasEntry[];
+  truncated: boolean;
+}
+
+export interface NasFileContent {
+  name: string;
+  path: string;
+  size: number;
+  text: string;
+}
+
 export interface Config {
   sources: Source[];
   subscriptions: { url: string; enabled: boolean; last_sync?: number }[];
@@ -415,6 +438,12 @@ export const api = {
   sourceContent: (id: string) =>
     request<{ kind: string; text: string }>(
       `/v/api/ext/sources/${encodeURIComponent(id)}/content`),
+  nasList: (path: string, kind: 'js' | 'py') =>
+    request<NasListing>(
+      `/v/api/ext/nas/list?path=${encodeURIComponent(path)}&kind=${kind}`),
+  nasRead: (path: string) =>
+    request<NasFileContent>(
+      `/v/api/ext/nas/read?path=${encodeURIComponent(path)}`),
   updateSource: (id: string, value: Partial<Source>) =>
     request<{ source: Source }>(`/v/api/ext/sources/${encodeURIComponent(id)}`, json('PATCH', value)),
   deleteSource: (id: string) =>

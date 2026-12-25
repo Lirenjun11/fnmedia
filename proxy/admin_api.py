@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -56,6 +57,182 @@ async def body_json(request: Request) -> dict:
         return value if isinstance(value, dict) else {}
     except (ValueError, TypeError):
         return {}
+
+
+# ---------------------------------------------------------------- NAS 文件选择
+# 管理页在浏览器里跑，原生 <input type="file"> 只能选本机文件；JS / PY 源文件
+# 常常放在 NAS 共享目录里，所以由服务端（root）列目录 / 读文本。只允许存储卷
+# 根目录下的文件，且读取只开放源码文本扩展名与 400 KB 上限。
+_FS_DEFAULT_ROOTS = tuple(
+    [f"/vol{i}" for i in range(1, 10)]
+    + [f"/volume{i}" for i in range(1, 10)]
+    + ["/home", "/mnt", "/media"]
+)
+_FS_EXTS = {
+    "js": {".js", ".mjs", ".txt"},
+    "py": {".py", ".txt"},
+    "all": {".js", ".mjs", ".py", ".txt"},
+}
+_FS_MAX_BYTES = 400_000
+_FS_MAX_ENTRIES = 2000
+
+
+def _fs_roots() -> list[Path]:
+    """可浏览的 NAS 存储卷根目录（测试可用 FNOS_FS_ROOTS 覆盖）。"""
+    override = os.environ.get("FNOS_FS_ROOTS", "")
+    raw = ([p.strip() for p in override.split(os.pathsep) if p.strip()]
+           if override else list(_FS_DEFAULT_ROOTS))
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for item in raw:
+        try:
+            p = Path(item).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        key = str(p)
+        if key in seen or not p.is_dir():
+            continue
+        seen.add(key)
+        roots.append(p)
+    return roots
+
+
+def _fs_exts(kind: str) -> set[str]:
+    return _FS_EXTS.get(str(kind or "").lower(), _FS_EXTS["all"])
+
+
+def _fs_inside(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def _fs_resolve(raw: str, roots: list[Path] | None = None) -> Path:
+    roots = roots if roots is not None else _fs_roots()
+    if not roots:
+        raise HTTPException(status_code=404, detail="未发现可浏览的 NAS 存储卷")
+    text = str(raw or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="缺少路径")
+    try:
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            raise HTTPException(status_code=400, detail="路径必须是绝对路径")
+        resolved = candidate.resolve(strict=True)
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=404, detail="路径不存在")
+    if not _fs_inside(resolved, roots):
+        raise HTTPException(status_code=403, detail="只能选择 NAS 存储卷内的文件")
+    return resolved
+
+
+@router.get("/nas/list")
+async def nas_list(request: Request):
+    """列出 NAS 存储卷目录（管理员）；kind=js / py 过滤文件后缀。"""
+    guard(request)
+    roots = _fs_roots()
+    if not roots:
+        return fail("未发现可浏览的 NAS 存储卷（/vol1 等）", 404)
+    raw = str(request.query_params.get("path") or "").strip()
+    exts = _fs_exts(str(request.query_params.get("kind") or "all"))
+    if not raw:
+        entries = []
+        for root in roots:
+            try:
+                mtime = int(root.stat().st_mtime)
+            except OSError:
+                mtime = 0
+            entries.append({"name": str(root), "path": str(root), "is_dir": True,
+                            "size": 0, "mtime": mtime})
+        return ok({"path": "", "parent": "", "roots": [str(r) for r in roots],
+                   "entries": entries, "truncated": False})
+    try:
+        path = _fs_resolve(raw, roots)
+    except HTTPException as exc:
+        return fail(str(exc.detail), exc.status_code)
+    if not path.is_dir():
+        return fail("该路径不是目录")
+
+    def _key(p: Path):
+        try:
+            is_dir = p.is_dir()
+        except OSError:
+            is_dir = False
+        return (not is_dir, p.name.lower())
+
+    try:
+        children = sorted(path.iterdir(), key=_key)
+    except OSError as exc:
+        return fail(f"无法读取目录：{exc.strerror or exc}")
+    entries = []
+    truncated = False
+    for child in children:
+        if child.name.startswith("."):
+            continue
+        try:
+            resolved = child.resolve(strict=True)
+            if not _fs_inside(resolved, roots):
+                continue
+            is_dir = resolved.is_dir()
+            if not is_dir and resolved.suffix.lower() not in exts:
+                continue
+            if len(entries) >= _FS_MAX_ENTRIES:
+                truncated = True
+                break
+            st = resolved.stat()
+            entries.append({
+                "name": child.name, "path": str(resolved), "is_dir": is_dir,
+                "size": 0 if is_dir else int(st.st_size),
+                "mtime": int(st.st_mtime),
+            })
+        except (OSError, RuntimeError):
+            continue
+    parent = "" if path in roots else str(path.parent)
+    return ok({"path": str(path), "parent": parent,
+               "roots": [str(r) for r in roots],
+               "entries": entries, "truncated": truncated})
+
+
+@router.get("/nas/read")
+async def nas_read(request: Request):
+    """读取 NAS 上的 JS / PY / TXT 源文件文本（管理员，上限 400 KB）。"""
+    guard(request)
+    raw = str(request.query_params.get("path") or "").strip()
+    if not raw:
+        return fail("缺少文件路径")
+    try:
+        path = _fs_resolve(raw)
+    except HTTPException as exc:
+        return fail(str(exc.detail), exc.status_code)
+    if not path.is_file():
+        return fail("该路径不是文件")
+    if path.suffix.lower() not in _FS_EXTS["all"]:
+        return fail("只支持 .js / .mjs / .py / .txt 文件")
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return fail(f"无法读取文件：{exc.strerror or exc}")
+    if size > _FS_MAX_BYTES:
+        return fail(f"文件过大（{max(1, round(size / 1024))} KB，上限 400 KB）")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return fail(f"无法读取文件：{exc.strerror or exc}")
+    if len(data) > _FS_MAX_BYTES:
+        return fail("文件过大（上限 400 KB）")
+    text: str | None = None
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            text = data.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        return fail("文件不是 UTF-8 / GBK 文本，无法载入")
+    if not text.strip():
+        return fail("文件内容为空")
+    return ok({"name": path.name, "path": str(path),
+               "size": len(data), "text": text})
 
 
 def _version() -> str:

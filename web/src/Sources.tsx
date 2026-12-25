@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, type Bootstrap, type ProbeResult, type Source } from './api';
+import {
+  api,
+  type Bootstrap,
+  type NasEntry,
+  type NasFileContent,
+  type NasListing,
+  type ProbeResult,
+  type Source,
+} from './api';
 import type { Notify } from './App';
 
 interface Props {
@@ -10,6 +18,172 @@ interface Props {
 
 type Action = 'enable' | 'disable' | 'delete';
 
+function fileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function FolderIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+      <path d="M3.5 7.5a2 2 0 0 1 2-2h4l1.7 2h7.3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+    </svg>
+  );
+}
+
+function FileIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+      <path d="M6.5 3.5h7l4 4v13h-11z" />
+      <path d="M13.5 3.5v4h4" />
+    </svg>
+  );
+}
+
+function NasFilePicker({
+  kind,
+  onClose,
+  onPick,
+}: {
+  kind: 'js' | 'py';
+  onClose: () => void;
+  onPick: (file: NasFileContent) => void | Promise<void>;
+}) {
+  const [listing, setListing] = useState<NasListing | null>(null);
+  const [pathInput, setPathInput] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [picking, setPicking] = useState('');
+  const [error, setError] = useState('');
+
+  async function open(path: string) {
+    setLoading(true);
+    setError('');
+    try {
+      const data = await api.nasList(path, kind);
+      setListing(data);
+      setPathInput(data.path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取 NAS 目录失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void open('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind]);
+
+  async function choose(entry: NasEntry) {
+    if (entry.is_dir) {
+      await open(entry.path);
+      return;
+    }
+    setPicking(entry.path);
+    setError('');
+    try {
+      const file = await api.nasRead(entry.path);
+      await onPick(file);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取 NAS 文件失败');
+    } finally {
+      setPicking('');
+    }
+  }
+
+  const suffix = kind === 'js' ? '.js / .mjs / .txt' : '.py / .txt';
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div
+        className="modal wide" role="dialog" aria-modal="true"
+        aria-label={`从 NAS 选择 ${kind === 'js' ? '.js' : '.py'} 文件`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-title">从 NAS 选择 {kind === 'js' ? '.js' : '.py'} 文件</div>
+        <p className="card-sub">浏览 NAS 存储卷，选择要载入的源文件；单文件上限 400 KB。</p>
+        <div className="nas-picker">
+          <div className="nas-pathbar">
+            <button
+              className="btn sm ghost" type="button"
+              disabled={!listing || listing.path === ''}
+              onClick={() => void open(listing?.parent || '')}
+            >
+              上一级
+            </button>
+            <input
+              className="nas-path-input" type="text" value={pathInput}
+              placeholder="输入 NAS 路径，例如 /vol1/1000/..."
+              aria-label="NAS 路径"
+              onChange={(e) => setPathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void open(pathInput.trim());
+                }
+              }}
+            />
+            <button className="btn sm ghost" type="button"
+                    onClick={() => void open(pathInput.trim())}>
+              前往
+            </button>
+          </div>
+          {listing && listing.roots.length > 0 && (
+            <div className="nas-roots">
+              {listing.roots.map((root) => (
+                <button
+                  key={root} type="button"
+                  className={`btn sm ghost ${listing.path === root ? 'active' : ''}`}
+                  aria-pressed={listing.path === root}
+                  onClick={() => void open(root)}
+                >
+                  {root}
+                </button>
+              ))}
+            </div>
+          )}
+          {error && <div className="nas-error" role="alert">{error}</div>}
+          <div className="nas-list" aria-busy={loading}>
+            {loading ? (
+              <div className="nas-empty">正在读取目录…</div>
+            ) : !listing || listing.entries.length === 0 ? (
+              <div className="nas-empty">
+                {listing?.path ? '这个目录里没有可用的文件或子目录' : '没有可浏览的 NAS 存储卷'}
+              </div>
+            ) : (
+              listing.entries.map((entry) => (
+                <button
+                  key={entry.path} type="button" className="nas-row"
+                  disabled={picking === entry.path}
+                  onClick={() => void choose(entry)}
+                >
+                  <span className="nas-ico">{entry.is_dir ? <FolderIcon /> : <FileIcon />}</span>
+                  <span className="nas-name" title={entry.name}>{entry.name}</span>
+                  <span className="nas-meta">
+                    {entry.is_dir ? '目录' : picking === entry.path
+                      ? '读取中…' : `${fileSize(entry.size)} · 选择`}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+          {listing?.truncated && (
+            <p className="hint">目录项过多，仅显示前 2000 项，可直接输入路径前往。</p>
+          )}
+          <div className="nas-current mono" title={listing?.path || ''}>
+            当前位置：{listing?.path || 'NAS 存储卷'}
+          </div>
+        </div>
+        <div className="modal-actions">
+          <span className="small">支持 {suffix}</span>
+          <button className="btn ghost" type="button" onClick={onClose}>取消</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function SourcesPage({ boot, refresh, notify }: Props) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [probe, setProbe] = useState<Record<string, ProbeResult>>({});
@@ -18,6 +192,7 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
   const [showJs, setShowJs] = useState(false);
   const [showPy, setShowPy] = useState(false);
   const [showProbe, setShowProbe] = useState(false);
+  const [nasPicker, setNasPicker] = useState<'js' | 'py' | null>(null);
   const [keyword, setKeyword] = useState('');
   const [busy, setBusy] = useState('');
   const [form, setForm] = useState({ name: '', key: '', api: '', detail: '' });
@@ -236,6 +411,21 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
         + `${result.probe.classes} 个分类），已启用`, 'ok');
       await refresh();
     });
+  }
+
+  function loadFromNas(kind: 'js' | 'py', file: NasFileContent) {
+    if (kind === 'js') {
+      setJsForm((f) => ({
+        name: f.name.trim() ? f.name : file.name.replace(/\.(js|mjs|txt)$/i, ''),
+        rule: file.text,
+      }));
+    } else {
+      setPyForm((f) => ({
+        name: f.name.trim() ? f.name : file.name.replace(/\.(py|txt)$/i, ''),
+        code: file.text,
+      }));
+    }
+    notify(`已从 NAS 载入 ${file.name}（${Math.max(1, Math.round(file.size / 1024))} KB）`, 'ok');
   }
 
   function openEdit(s: Source) {
@@ -481,6 +671,10 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                           onClick={() => jsFileRef.current?.click()}>
                     选择 .js 文件
                   </button>
+                  <button className="btn sm ghost" type="button"
+                          onClick={() => setNasPicker('js')}>
+                    从 NAS 选择
+                  </button>
                   {jsForm.rule.trim() ? (
                     <button className="btn sm ghost" type="button"
                             onClick={() => setJsForm((f) => ({ ...f, rule: '' }))}>
@@ -548,6 +742,10 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                   <button className="btn sm ghost" type="button"
                           onClick={() => pyFileRef.current?.click()}>
                     选择 .py 文件
+                  </button>
+                  <button className="btn sm ghost" type="button"
+                          onClick={() => setNasPicker('py')}>
+                    从 NAS 选择
                   </button>
                   {pyForm.code.trim() ? (
                     <button className="btn sm ghost" type="button"
@@ -688,6 +886,14 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
               </div>
             </div>
           </div>
+        )}
+
+        {nasPicker && (
+          <NasFilePicker
+            kind={nasPicker}
+            onClose={() => setNasPicker(null)}
+            onPick={(file) => loadFromNas(nasPicker, file)}
+          />
         )}
 
         {boot.sources.length === 0 ? (
