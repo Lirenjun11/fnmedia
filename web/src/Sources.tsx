@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   api,
   type Bootstrap,
@@ -111,7 +112,8 @@ function NasFilePicker({
 
   const suffix = kind === 'js' ? '.js / .mjs / .txt' : '.py / .txt';
   const roots = listing?.roots || [];
-  return (
+  // 挂到 body：卡片有 backdrop-filter，会成为 fixed 后代的包含块，导致弹窗跟着页面滚动。
+  return createPortal(
     <div className="modal-overlay" onClick={onClose}>
       <div
         className="modal nas-modal" role="dialog" aria-modal="true"
@@ -221,7 +223,8 @@ function NasFilePicker({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -562,16 +565,16 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                   onClick={() => { setKeyword(''); setShowProbe(true); }}>
             有效性检测
           </button>
-          <button className="btn sm primary" onClick={() => setShowAdd(!showAdd)}>
+          <button className="btn sm primary" onClick={() => setShowAdd(true)}>
             添加视频源
           </button>
-          <button className="btn sm info" onClick={() => setShowHg(!showHg)}>
+          <button className="btn sm info" onClick={() => setShowHg(true)}>
             添加红果服务
           </button>
-          <button className="btn sm info" onClick={() => setShowJs(!showJs)}>
+          <button className="btn sm info" onClick={() => setShowJs(true)}>
             添加 JS 源
           </button>
-          <button className="btn sm info" onClick={() => setShowPy(!showPy)}>
+          <button className="btn sm info" onClick={() => setShowPy(true)}>
             添加 Python 源
           </button>
           {selected.size === 0 && (
@@ -579,7 +582,7 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
           )}
         </div>
 
-        {showProbe && (
+        {showProbe && createPortal(
           <div className="modal-overlay" onClick={() => setShowProbe(false)}>
             <div className="modal" onClick={(e) => e.stopPropagation()}>
               <div className="modal-title">视频源有效性检测</div>
@@ -602,228 +605,272 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                 </button>
               </div>
             </div>
-          </div>
+          </div>,
+          document.body,
         )}
 
-        {showAdd && (
-          <div className="stack probe-box mt">
-            <div className="row">
-              {field('name', '名称', '例如：示例资源')}
-              {field('key', 'KEY', '例如：example.com')}
+        {showAdd && createPortal(
+          <div className="modal-overlay" onClick={() => setShowAdd(false)}>
+            <div className="modal" role="dialog" aria-modal="true"
+                 aria-label="添加视频源" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">添加视频源</div>
+              <p className="card-sub">填写苹果 CMS 采集接口信息，添加后默认未启用。</p>
+              <div className="stack">
+                <div className="row">
+                  {field('name', '名称', '例如：示例资源')}
+                  {field('key', 'KEY', '例如：example.com')}
+                </div>
+                <div className="row">
+                  {field('api', 'API 地址', '苹果 CMS 采集接口')}
+                  {field('detail', 'DETAIL 地址', '站点主页（可选）')}
+                </div>
+              </div>
+              <div className="modal-actions">
+                <span className="small" />
+                <button className="btn ghost" type="button"
+                        onClick={() => setShowAdd(false)}>取消</button>
+                <button className="btn primary" type="button" disabled={busy === 'add'}
+                        onClick={() => void doAdd()}>
+                  {busy === 'add' ? '添加中…' : '添加'}
+                </button>
+              </div>
             </div>
-            <div className="row">
-              {field('api', 'API 地址', '苹果 CMS 采集接口')}
-              {field('detail', 'DETAIL 地址', '站点主页（可选）')}
-            </div>
-            <div className="row end">
-              <button className="btn primary sm" disabled={busy === 'add'}
-                      onClick={() => void doAdd()}>添加</button>
-            </div>
-          </div>
+          </div>,
+          document.body,
         )}
 
-        {showHg && (
-          <div className="stack probe-box mt">
-            <p className="card-sub">
-              填入自托管 hongguo-web 的地址（容器默认端口 8787）。
-              录入后会先校验 <code>/health</code>，确认是红果服务才保存；
-              保存后与普通片源一样参与搜索、详情、播放、账号授权，
-              也能在「虚拟媒体库 → 片源映射」里按源 × 分类建库。
-            </p>
-            <div className="row">
-              <div className="grow">
-                <label className="field">服务地址</label>
-                <input type="text" value={hgForm.api}
-                       placeholder="http://192.168.1.10:8787"
-                       onChange={(e) => setHgForm((f) => ({ ...f, api: e.target.value }))} />
+        {showHg && createPortal(
+          <div className="modal-overlay" onClick={() => setShowHg(false)}>
+            <div className="modal" role="dialog" aria-modal="true"
+                 aria-label="添加红果服务" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">添加红果服务</div>
+              <p className="card-sub">
+                填入自托管 hongguo-web 的地址（容器默认端口 8787）。
+                录入后会先校验 <code>/health</code>，确认是红果服务才保存；
+                保存后与普通片源一样参与搜索、详情、播放、账号授权，
+                也能在「虚拟媒体库 → 片源映射」里按源 × 分类建库。
+              </p>
+              <div className="stack">
+                <div className="row">
+                  <div className="grow">
+                    <label className="field" htmlFor="hg-api">服务地址</label>
+                    <input id="hg-api" type="text" value={hgForm.api}
+                           placeholder="http://192.168.1.10:8787"
+                           onChange={(e) => setHgForm((f) => ({ ...f, api: e.target.value }))} />
+                  </div>
+                  <div className="grow">
+                    <label className="field" htmlFor="hg-token">访问口令（TOKEN，可选）</label>
+                    <input id="hg-token" type="text" value={hgForm.token}
+                           placeholder="容器环境变量 TOKEN 的值"
+                           onChange={(e) => setHgForm((f) => ({ ...f, token: e.target.value }))} />
+                  </div>
+                </div>
+                <div className="row">
+                  <div className="grow">
+                    <label className="field" htmlFor="hg-name">名称（可选）</label>
+                    <input id="hg-name" type="text" value={hgForm.name} placeholder="例如：红果短剧"
+                           onChange={(e) => setHgForm((f) => ({ ...f, name: e.target.value }))} />
+                  </div>
+                </div>
+                {hgRemotes.length > 0 && (
+                  <div className="row">
+                    <div className="grow">
+                      <label className="field" htmlFor="hg-remote">数据源（可选，默认用服务的当前启用源）</label>
+                      <select id="hg-remote" value={hgForm.remote}
+                              onChange={(e) => setHgForm((f) => ({ ...f, remote: e.target.value }))}>
+                        <option value="">跟随当前启用源</option>
+                        {hgRemotes.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}{s.active ? '（当前启用）' : ''}{s.error ? '（异常）' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
               </div>
-              <div className="grow">
-                <label className="field">访问口令（TOKEN，可选）</label>
-                <input type="text" value={hgForm.token}
-                       placeholder="容器环境变量 TOKEN 的值"
-                       onChange={(e) => setHgForm((f) => ({ ...f, token: e.target.value }))} />
-              </div>
-            </div>
-            <div className="row">
-              <div className="grow">
-                <label className="field">名称（可选）</label>
-                <input type="text" value={hgForm.name} placeholder="例如：红果短剧"
-                       onChange={(e) => setHgForm((f) => ({ ...f, name: e.target.value }))} />
-              </div>
-              <div className="row end">
-                <button className="btn sm" disabled={busy === 'hg-remotes'}
+              <div className="modal-actions">
+                <span className="small" />
+                <button className="btn ghost" type="button"
+                        onClick={() => setShowHg(false)}>取消</button>
+                <button className="btn" type="button" disabled={busy === 'hg-remotes'}
                         onClick={() => void loadHgRemotes()}>
                   {busy === 'hg-remotes' ? '获取中…' : '获取数据源'}
                 </button>
-                <button className="btn primary sm" disabled={busy === 'add-hg'}
+                <button className="btn primary" type="button" disabled={busy === 'add-hg'}
                         onClick={() => void doAddHg()}>
                   {busy === 'add-hg' ? '校验中…' : '录入'}
                 </button>
               </div>
             </div>
-            {hgRemotes.length > 0 && (
-              <div className="row">
-                <div className="grow">
-                  <label className="field">数据源（可选，默认用服务的当前启用源）</label>
-                  <select value={hgForm.remote}
-                          onChange={(e) => setHgForm((f) => ({ ...f, remote: e.target.value }))}>
-                    <option value="">跟随当前启用源</option>
-                    {hgRemotes.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}{s.active ? '（当前启用）' : ''}{s.error ? '（异常）' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-          </div>
+          </div>,
+          document.body,
         )}
 
-        {showJs && (
-          <div className="stack probe-box mt">
-            <p className="card-sub">
-              粘贴或上传 drpy2 单文件源（<code>var rule = {'{...}'}</code> 的 .js）全文。
-              只解析规则对象并用 HTML 选择器抓取，不引入 Node、不执行 <code>lazy</code> 里的 JS；
-              播放地址走内置的通用播放页解析。磁力源的链接是 <code>magnet:</code>，
-              录入后能浏览但播不了，会明确提示。
-            </p>
-            <div className="row">
-              <div className="grow">
-                <label className="field">名称（可选，默认取规则标题）</label>
-                <input type="text" value={jsForm.name} placeholder="例如：独播库"
-                       onChange={(e) => setJsForm((f) => ({ ...f, name: e.target.value }))} />
-              </div>
-            </div>
-            <div>
-              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                <label className="field">规则内容</label>
-                <div className="row" style={{ gap: 8 }}>
-                  <input
-                    ref={jsFileRef} type="file" style={{ display: 'none' }}
-                    accept=".js,.txt,text/javascript,application/javascript"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      e.target.value = '';
+        {showJs && createPortal(
+          <div className="modal-overlay" onClick={() => setShowJs(false)}>
+            <div className="modal wide" role="dialog" aria-modal="true"
+                 aria-label="添加 JS 源" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">添加 JS 源</div>
+              <p className="card-sub">
+                粘贴或上传 drpy2 单文件源（<code>var rule = {'{...}'}</code> 的 .js）全文。
+                只解析规则对象并用 HTML 选择器抓取，不引入 Node、不执行 <code>lazy</code> 里的 JS；
+                播放地址走内置的通用播放页解析。磁力源的链接是 <code>magnet:</code>，
+                录入后能浏览但播不了，会明确提示。
+              </p>
+              <div className="stack">
+                <div className="row">
+                  <div className="grow">
+                    <label className="field" htmlFor="js-name">名称（可选，默认取规则标题）</label>
+                    <input id="js-name" type="text" value={jsForm.name} placeholder="例如：独播库"
+                           onChange={(e) => setJsForm((f) => ({ ...f, name: e.target.value }))} />
+                  </div>
+                </div>
+                <div>
+                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label className="field" htmlFor="js-rule">规则内容</label>
+                    <div className="row" style={{ gap: 8 }}>
+                      <input
+                        ref={jsFileRef} type="file" style={{ display: 'none' }}
+                        accept=".js,.txt,text/javascript,application/javascript"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (file) void loadJsFile(file);
+                        }}
+                      />
+                      <button className="btn sm ghost" type="button"
+                              onClick={() => jsFileRef.current?.click()}>
+                        选择 .js 文件
+                      </button>
+                      <button className="btn sm ghost" type="button"
+                              onClick={() => setNasPicker('js')}>
+                        从 NAS 选择
+                      </button>
+                      {jsForm.rule.trim() ? (
+                        <button className="btn sm ghost" type="button"
+                                onClick={() => setJsForm((f) => ({ ...f, rule: '' }))}>
+                          清空
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <textarea
+                    id="js-rule" rows={10} value={jsForm.rule} spellCheck={false}
+                    placeholder="var rule = { title: '...', host: 'https://...', ... }（也可以把 .js 文件直接拖进来）"
+                    style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+                    onChange={(e) => setJsForm((f) => ({ ...f, rule: e.target.value }))}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const file = e.dataTransfer.files?.[0];
                       if (file) void loadJsFile(file);
                     }}
                   />
-                  <button className="btn sm ghost" type="button"
-                          onClick={() => jsFileRef.current?.click()}>
-                    选择 .js 文件
-                  </button>
-                  <button className="btn sm ghost" type="button"
-                          onClick={() => setNasPicker('js')}>
-                    从 NAS 选择
-                  </button>
-                  {jsForm.rule.trim() ? (
-                    <button className="btn sm ghost" type="button"
-                            onClick={() => setJsForm((f) => ({ ...f, rule: '' }))}>
-                      清空
-                    </button>
-                  ) : null}
+                  <p className="small">
+                    {jsForm.rule.trim()
+                      ? `已载入 ${jsForm.rule.length.toLocaleString()} 字符，可直接录入`
+                      : '支持 .js / .txt，单文件上限 400 KB'}
+                  </p>
                 </div>
               </div>
-              <textarea
-                rows={10} value={jsForm.rule} spellCheck={false}
-                placeholder="var rule = { title: '...', host: 'https://...', ... }（也可以把 .js 文件直接拖进来）"
-                style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
-                onChange={(e) => setJsForm((f) => ({ ...f, rule: e.target.value }))}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) void loadJsFile(file);
-                }}
-              />
-              <p className="small">
-                {jsForm.rule.trim()
-                  ? `已载入 ${jsForm.rule.length.toLocaleString()} 字符，可直接录入`
-                  : '支持 .js / .txt，单文件上限 400 KB'}
-              </p>
-            </div>
-            <div className="row end">
-              <button className="btn primary sm" disabled={busy === 'add-js'}
-                      onClick={() => void doAddJs()}>
-                {busy === 'add-js' ? '校验中…' : '录入'}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {showPy && (
-          <div className="stack probe-box mt">
-            <p className="card-sub">
-              粘贴或上传 Python 源全文：TVBox 的 <code>class Spider</code>，
-              或简写的 <code>home(ctx)</code> / <code>category(...)</code> / <code>detail(...)</code> 风格，
-              方法返回 JSON 字符串即可。源码存进本机配置，调用时在独立子进程
-              里执行（超时直接终止），不会跑在服务进程内；分类 / 搜索 / 详情 /
-              播放与其它片源一致，也参与账号授权和虚拟库映射。
-            </p>
-            <div className="row">
-              <div className="grow">
-                <label className="field">名称（可选）</label>
-                <input type="text" value={pyForm.name} placeholder="例如：电影先生"
-                       onChange={(e) => setPyForm((f) => ({ ...f, name: e.target.value }))} />
+              <div className="modal-actions">
+                <span className="small" />
+                <button className="btn ghost" type="button"
+                        onClick={() => setShowJs(false)}>取消</button>
+                <button className="btn primary" type="button" disabled={busy === 'add-js'}
+                        onClick={() => void doAddJs()}>
+                  {busy === 'add-js' ? '校验中…' : '录入'}
+                </button>
               </div>
             </div>
-            <div>
-              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                <label className="field">源文件内容</label>
-                <div className="row" style={{ gap: 8 }}>
-                  <input
-                    ref={pyFileRef} type="file" style={{ display: 'none' }}
-                    accept=".py,.txt,text/x-python"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      e.target.value = '';
+          </div>,
+          document.body,
+        )}
+
+        {showPy && createPortal(
+          <div className="modal-overlay" onClick={() => setShowPy(false)}>
+            <div className="modal wide" role="dialog" aria-modal="true"
+                 aria-label="添加 Python 源" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">添加 Python 源</div>
+              <p className="card-sub">
+                粘贴或上传 Python 源全文：TVBox 的 <code>class Spider</code>，
+                或简写的 <code>home(ctx)</code> / <code>category(...)</code> / <code>detail(...)</code> 风格，
+                方法返回 JSON 字符串即可。源码存进本机配置，调用时在独立子进程
+                里执行（超时直接终止），不会跑在服务进程内；分类 / 搜索 / 详情 /
+                播放与其它片源一致，也参与账号授权和虚拟库映射。
+              </p>
+              <div className="stack">
+                <div className="row">
+                  <div className="grow">
+                    <label className="field" htmlFor="py-name">名称（可选）</label>
+                    <input id="py-name" type="text" value={pyForm.name} placeholder="例如：电影先生"
+                           onChange={(e) => setPyForm((f) => ({ ...f, name: e.target.value }))} />
+                  </div>
+                </div>
+                <div>
+                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label className="field" htmlFor="py-code">源文件内容</label>
+                    <div className="row" style={{ gap: 8 }}>
+                      <input
+                        ref={pyFileRef} type="file" style={{ display: 'none' }}
+                        accept=".py,.txt,text/x-python"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (file) void loadPyFile(file);
+                        }}
+                      />
+                      <button className="btn sm ghost" type="button"
+                              onClick={() => pyFileRef.current?.click()}>
+                        选择 .py 文件
+                      </button>
+                      <button className="btn sm ghost" type="button"
+                              onClick={() => setNasPicker('py')}>
+                        从 NAS 选择
+                      </button>
+                      {pyForm.code.trim() ? (
+                        <button className="btn sm ghost" type="button"
+                                onClick={() => setPyForm((f) => ({ ...f, code: '' }))}>
+                          清空
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <textarea
+                    id="py-code" rows={10} value={pyForm.code} spellCheck={false}
+                    placeholder="class Spider(object): ...（也可以把 .py 文件直接拖进来）"
+                    style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+                    onChange={(e) => setPyForm((f) => ({ ...f, code: e.target.value }))}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const file = e.dataTransfer.files?.[0];
                       if (file) void loadPyFile(file);
                     }}
                   />
-                  <button className="btn sm ghost" type="button"
-                          onClick={() => pyFileRef.current?.click()}>
-                    选择 .py 文件
-                  </button>
-                  <button className="btn sm ghost" type="button"
-                          onClick={() => setNasPicker('py')}>
-                    从 NAS 选择
-                  </button>
-                  {pyForm.code.trim() ? (
-                    <button className="btn sm ghost" type="button"
-                            onClick={() => setPyForm((f) => ({ ...f, code: '' }))}>
-                      清空
-                    </button>
-                  ) : null}
+                  <p className="small">
+                    {pyForm.code.trim()
+                      ? `已载入 ${pyForm.code.length.toLocaleString()} 字符，可直接录入`
+                      : '支持 .py / .txt，单文件上限 400 KB'}
+                  </p>
                 </div>
               </div>
-              <textarea
-                rows={10} value={pyForm.code} spellCheck={false}
-                placeholder="class Spider(object): ...（也可以把 .py 文件直接拖进来）"
-                style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
-                onChange={(e) => setPyForm((f) => ({ ...f, code: e.target.value }))}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) void loadPyFile(file);
-                }}
-              />
-              <p className="small">
-                {pyForm.code.trim()
-                  ? `已载入 ${pyForm.code.length.toLocaleString()} 字符，可直接录入`
-                  : '支持 .py / .txt，单文件上限 400 KB'}
-              </p>
+              <div className="modal-actions">
+                <span className="small" />
+                <button className="btn ghost" type="button"
+                        onClick={() => setShowPy(false)}>取消</button>
+                <button className="btn primary" type="button" disabled={busy === 'add-py'}
+                        onClick={() => void doAddPy()}>
+                  {busy === 'add-py' ? '校验中…' : '录入'}
+                </button>
+              </div>
             </div>
-            <div className="row end">
-              <button className="btn primary sm" disabled={busy === 'add-py'}
-                      onClick={() => void doAddPy()}>
-                {busy === 'add-py' ? '校验中…' : '录入'}
-              </button>
-            </div>
-          </div>
+          </div>,
+          document.body,
         )}
 
-        {editing && (
+        {editing && createPortal(
           <div className="modal-overlay" onClick={() => setEditing(null)}>
             <div className={`modal ${editing.kind === 'drpy' || editing.kind === 'py' ? 'wide' : ''}`}
                  onClick={(e) => e.stopPropagation()}>
@@ -926,7 +973,8 @@ export default function SourcesPage({ boot, refresh, notify }: Props) {
                 </button>
               </div>
             </div>
-          </div>
+          </div>,
+          document.body,
         )}
 
         {nasPicker && (

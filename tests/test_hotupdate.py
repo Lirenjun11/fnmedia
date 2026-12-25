@@ -112,6 +112,39 @@ class HotUpdateTest(unittest.TestCase):
             st = hotupdate.status()
         self.assertEqual(st["status"], "error")
 
+    def test_fetch_sha_retries_transient_error(self):
+        """下载校验文件遇到连接被断开（RemoteProtocolError）时应重试成功。"""
+        token = "a" * 64
+        calls = {"n": 0}
+
+        class FakeResp:
+            text = f"{token}  fnmedia-ext-0.0.2.41.fpk\n"
+            def raise_for_status(self):
+                pass
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def get(self, *args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise hotupdate.httpx.RemoteProtocolError("Server disconnected")
+                return FakeResp()
+
+        import asyncio
+        async def run():
+            with patch.object(hotupdate.httpx, "AsyncClient", FakeClient), \
+                 patch.object(hotupdate.asyncio, "sleep", AsyncMock()):
+                return await hotupdate._fetch_sha(
+                    None, "https://github.com/x/y/a.sha256")
+
+        self.assertEqual(asyncio.run(run()), token)
+        self.assertEqual(calls["n"], 2)
+
 
 class UpdateEndpointTest(unittest.TestCase):
     def setUp(self):

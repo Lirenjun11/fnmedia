@@ -293,17 +293,33 @@ async def _download(client: httpx.AsyncClient, url: str, dest: Path,
 
 
 async def _fetch_sha(client: httpx.AsyncClient, url: str) -> str:
+    """读取 .sha256 校验文件。
+
+    刚下载完 24MB 安装包后，原连接池里的空闲连接可能已被 GitHub CDN 关闭，
+    复用会抛 RemoteProtocolError；校验文件很小，这里改用独立连接并重试。
+    """
     _validate_url(url)
-    try:
-        resp = await client.get(url, follow_redirects=True,
-                                headers={"User-Agent": "fnmedia-ext-updater"})
-        resp.raise_for_status()
-    except Exception as exc:  # noqa: BLE001
-        raise HotUpdateError(f"下载校验文件失败：{type(exc).__name__}") from exc
-    token = (resp.text.strip().split() or [""])[0].lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", token):
-        raise HotUpdateError("校验文件格式不正确")
-    return token
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(60.0, connect=15.0),
+                    follow_redirects=True, trust_env=False) as solo:
+                resp = await solo.get(
+                    url, headers={"User-Agent": "fnmedia-ext-updater",
+                                  "Connection": "close"})
+                resp.raise_for_status()
+            token = (resp.text.strip().split() or [""])[0].lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", token):
+                raise HotUpdateError("校验文件格式不正确")
+            return token
+        except HotUpdateError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+    raise HotUpdateError(f"下载校验文件失败：{type(last_exc).__name__}") from last_exc
 
 
 def _sha256_file(path: Path) -> str:
@@ -464,6 +480,9 @@ async def _run_update(pkg: dict, target: str) -> None:
         _persist()
         pkg_path = work / (pkg.get("name") or "fnmedia-ext.fpk")
         await _download(client, pkg["url"], pkg_path, int(pkg.get("size") or 0))
+        with _LOCK:
+            _STATE.update(progress="正在下载校验文件…")
+        _persist()
         sum_url = str(pkg.get("sum_url") or "")
         if not sum_url:
             raise HotUpdateError("Release 缺少 .sha256 校验附件，已中止")
