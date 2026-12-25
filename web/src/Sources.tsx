@@ -41,6 +41,15 @@ function FileIcon() {
   );
 }
 
+function rootLabel(root: string, index: number, total: number): string {
+  if (/^\/(vol|volume)\d+$/.test(root)) {
+    return index === 0 ? '我的文件' : `存储卷 ${index + 1}`;
+  }
+  if (root === '/mnt' || root === '/media') return '外接存储';
+  if (root === '/home') return '主目录';
+  return total === 1 ? '我的文件' : root;
+}
+
 function NasFilePicker({
   kind,
   onClose,
@@ -54,11 +63,13 @@ function NasFilePicker({
   const [pathInput, setPathInput] = useState('');
   const [loading, setLoading] = useState(true);
   const [picking, setPicking] = useState('');
+  const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
 
   async function open(path: string) {
     setLoading(true);
     setError('');
+    setSelected('');
     try {
       const data = await api.nasList(path, kind);
       setListing(data);
@@ -93,91 +104,121 @@ function NasFilePicker({
     }
   }
 
+  const activeEntry = listing?.entries.find((e) => e.path === selected);
+  function confirm() {
+    if (activeEntry) void choose(activeEntry);
+  }
+
   const suffix = kind === 'js' ? '.js / .mjs / .txt' : '.py / .txt';
+  const roots = listing?.roots || [];
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div
-        className="modal wide" role="dialog" aria-modal="true"
+        className="modal nas-modal" role="dialog" aria-modal="true"
         aria-label={`从 NAS 选择 ${kind === 'js' ? '.js' : '.py'} 文件`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-title">从 NAS 选择 {kind === 'js' ? '.js' : '.py'} 文件</div>
-        <p className="card-sub">浏览 NAS 存储卷，选择要载入的源文件；单文件上限 400 KB。</p>
-        <div className="nas-picker">
-          <div className="nas-pathbar">
-            <button
-              className="btn sm ghost" type="button"
-              disabled={!listing || listing.path === ''}
-              onClick={() => void open(listing?.parent || '')}
-            >
-              上一级
-            </button>
-            <input
-              className="nas-path-input" type="text" value={pathInput}
-              placeholder="输入 NAS 路径，例如 /vol1/1000/..."
-              aria-label="NAS 路径"
-              onChange={(e) => setPathInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void open(pathInput.trim());
-                }
-              }}
-            />
-            <button className="btn sm ghost" type="button"
-                    onClick={() => void open(pathInput.trim())}>
-              前往
-            </button>
-          </div>
-          {listing && listing.roots.length > 0 && (
-            <div className="nas-roots">
-              {listing.roots.map((root) => (
+        <div className="nas-dialog-head">
+          <span>请选择 {kind === 'js' ? '.js' : '.py'} 文件</span>
+          <button type="button" className="nas-close" aria-label="关闭" onClick={onClose}>
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor"
+                    strokeWidth="1.8" strokeLinecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div className="nas-dialog-body">
+          <aside className="nas-side" aria-label="存储位置">
+            {roots.map((root, i) => {
+              const active = listing?.path === root
+                || !!listing?.path?.startsWith(`${root}/`);
+              return (
                 <button
                   key={root} type="button"
-                  className={`btn sm ghost ${listing.path === root ? 'active' : ''}`}
-                  aria-pressed={listing.path === root}
+                  className={`nas-side-item ${active ? 'active' : ''}`}
+                  aria-current={active ? 'true' : undefined}
+                  title={root}
                   onClick={() => void open(root)}
                 >
-                  {root}
+                  {rootLabel(root, i, roots.length)}
                 </button>
-              ))}
+              );
+            })}
+          </aside>
+          <div className="nas-main">
+            <div className="nas-toolbar">
+              <button
+                className="btn sm ghost" type="button"
+                disabled={!listing || listing.path === '' || listing.path === listing.parent}
+                onClick={() => void open(listing?.parent || '')}
+              >
+                上一级
+              </button>
+              <input
+                className="nas-path-input" type="text" value={pathInput}
+                placeholder="输入 NAS 路径，例如 /vol1/1000/..."
+                aria-label="NAS 路径"
+                onChange={(e) => setPathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void open(pathInput.trim());
+                  }
+                }}
+              />
+              <button className="btn sm ghost" type="button"
+                      onClick={() => void open(pathInput.trim())}>
+                前往
+              </button>
             </div>
-          )}
-          {error && <div className="nas-error" role="alert">{error}</div>}
-          <div className="nas-list" aria-busy={loading}>
-            {loading ? (
-              <div className="nas-empty">正在读取目录…</div>
-            ) : !listing || listing.entries.length === 0 ? (
-              <div className="nas-empty">
-                {listing?.path ? '这个目录里没有可用的文件或子目录' : '没有可浏览的 NAS 存储卷'}
-              </div>
-            ) : (
-              listing.entries.map((entry) => (
-                <button
-                  key={entry.path} type="button" className="nas-row"
-                  disabled={picking === entry.path}
-                  onClick={() => void choose(entry)}
-                >
-                  <span className="nas-ico">{entry.is_dir ? <FolderIcon /> : <FileIcon />}</span>
-                  <span className="nas-name" title={entry.name}>{entry.name}</span>
-                  <span className="nas-meta">
-                    {entry.is_dir ? '目录' : picking === entry.path
-                      ? '读取中…' : `${fileSize(entry.size)} · 选择`}
-                  </span>
-                </button>
-              ))
+            {error && <div className="nas-error" role="alert">{error}</div>}
+            <div className="nas-list" aria-busy={loading}>
+              {loading ? (
+                <div className="nas-empty">正在读取目录…</div>
+              ) : !listing || listing.entries.length === 0 ? (
+                <div className="nas-empty">
+                  {listing?.path ? '这个目录里没有可用的文件或子目录' : '没有可浏览的 NAS 存储卷'}
+                </div>
+              ) : (
+                listing.entries.map((entry) => (
+                  <button
+                    key={entry.path} type="button"
+                    className={`nas-row ${selected === entry.path ? 'selected' : ''}`}
+                    disabled={picking === entry.path}
+                    aria-pressed={selected === entry.path}
+                    onClick={() => setSelected(entry.path)}
+                    onDoubleClick={() => void choose(entry)}
+                  >
+                    <span className="nas-arrow">{entry.is_dir ? '›' : ''}</span>
+                    <span className={`nas-ico ${entry.is_dir ? 'folder' : ''}`}>
+                      {entry.is_dir ? <FolderIcon /> : <FileIcon />}
+                    </span>
+                    <span className="nas-name" title={entry.name}>{entry.name}</span>
+                    <span className="nas-meta">
+                      {entry.is_dir ? '' : picking === entry.path
+                        ? '读取中…' : fileSize(entry.size)}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+            {listing?.truncated && (
+              <p className="hint">目录项过多，仅显示前 2000 项，可直接输入路径前往。</p>
             )}
           </div>
-          {listing?.truncated && (
-            <p className="hint">目录项过多，仅显示前 2000 项，可直接输入路径前往。</p>
-          )}
-          <div className="nas-current mono" title={listing?.path || ''}>
-            当前位置：{listing?.path || 'NAS 存储卷'}
-          </div>
         </div>
-        <div className="modal-actions">
-          <span className="small">支持 {suffix}</span>
-          <button className="btn ghost" type="button" onClick={onClose}>取消</button>
+        <div className="nas-dialog-foot">
+          <span className="nas-current mono" title={listing?.path || ''}>
+            {listing?.path || 'NAS 存储卷'} · 支持 {suffix}
+          </span>
+          <div className="nas-foot-btns">
+            <button className="btn" type="button" onClick={onClose}>取消</button>
+            <button className="btn primary" type="button"
+                    disabled={!activeEntry || picking === activeEntry.path}
+                    onClick={confirm}>
+              {picking ? '读取中…' : '选择'}
+            </button>
+          </div>
         </div>
       </div>
     </div>
