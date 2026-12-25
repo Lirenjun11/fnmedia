@@ -362,6 +362,24 @@ h1 {
 }
 .card-sub { color: var(--muted); font-size: 13px; line-height: 1.7; margin: 6px 0 16px; }
 .hint { color: var(--muted); font-size: 13px; line-height: 1.7; margin: 8px 0 0; letter-spacing: .01em; }
+.update-progress { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; max-width: 540px; }
+.update-progress .bar {
+  position: relative; height: 6px; border-radius: 999px;
+  background: var(--line); overflow: hidden;
+}
+.update-progress .bar > i {
+  display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--brand), var(--brand-2));
+  transition: width .4s var(--ease);
+}
+.update-progress .bar[data-indeterminate="1"] > i {
+  position: absolute; left: 0; width: 38%; min-width: 56px;
+  animation: updSlide 1.3s ease-in-out infinite;
+}
+@keyframes updSlide {
+  from { left: -40%; }
+  to { left: 100%; }
+}
 .divider { height: 1px; background: var(--line); margin: 20px 0; }
 .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
 label.row { cursor: pointer; flex-wrap: nowrap; align-items: center; }

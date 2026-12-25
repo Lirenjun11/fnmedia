@@ -122,7 +122,10 @@ def _reconcile_state() -> bool:
     status = _STATE.get("status")
     result = _apply_result_text()
     if status == "downloading":
-        # 下载阶段尚未启动独立脚本，服务重启只能重试，不能伪装完成。
+        # 下载任务还在跑时，运行期轮询不能把它误判成「重启中断」；
+        # 只有服务重启恢复（此时 _TASK 不存在）或任务异常消失才判定失败。
+        if _TASK is not None and not _TASK.done():
+            return changed
         _STATE.update(status="error",
                       progress="下载阶段被重启中断，请重新发起更新",
                       last_error="更新在下载阶段被重启中断",
@@ -238,7 +241,13 @@ async def _download(client: httpx.AsyncClient, url: str, dest: Path,
             total = int(resp.headers.get("content-length") or total_hint or 0)
             if total > MAX_DOWNLOAD:
                 raise HotUpdateError("安装包超过大小上限")
+            if total:
+                with _LOCK:
+                    _STATE["progress"] = (
+                        f"正在下载安装包 0%（0.0 / {total / 1048576:.1f} MB）…")
+                _persist()
             last_pct = -1
+            last_persist = 0.0
             with part.open("wb") as fh:
                 async for chunk in resp.aiter_bytes(1 << 18):
                     if not chunk:
@@ -247,13 +256,25 @@ async def _download(client: httpx.AsyncClient, url: str, dest: Path,
                     if got > MAX_DOWNLOAD:
                         raise HotUpdateError("安装包超过大小上限")
                     fh.write(chunk)
+                    now = time.monotonic()
                     if total:
                         pct = got * 100 // total
-                        if pct != last_pct and (pct // 5 != last_pct // 5 or pct == 100):
+                        if pct != last_pct:
                             last_pct = pct
                             with _LOCK:
-                                _STATE["progress"] = f"正在下载安装包 {pct}%…"
-                            _persist()
+                                _STATE["progress"] = (
+                                    f"正在下载安装包 {pct}%"
+                                    f"（{got / 1048576:.1f} / {total / 1048576:.1f} MB）…")
+                            # 1% 更新一次内存进度，落盘最多 2 次/秒，避免频繁 fsync。
+                            if now - last_persist >= 0.5 or pct == 100:
+                                last_persist = now
+                                _persist()
+                    elif now - last_persist >= 0.5:
+                        last_persist = now
+                        with _LOCK:
+                            _STATE["progress"] = (
+                                f"正在下载安装包（{got / 1048576:.1f} MB）…")
+                        _persist()
             if total and got != total:
                 raise HotUpdateError(f"下载不完整（{got}/{total}）")
         part.replace(dest)

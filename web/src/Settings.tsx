@@ -976,6 +976,14 @@ export function AboutPage({ boot, update, checking, onCheck, notify }: Props & {
 }) {
   const [applying, setApplying] = useState(false);
   const [stage, setStage] = useState('');
+  const busyRef = useRef(false);
+  const pollingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   async function waitForVersion(target: string, seconds = 45): Promise<boolean> {
     const deadline = Date.now() + seconds * 1000;
@@ -989,46 +997,118 @@ export function AboutPage({ boot, update, checking, onCheck, notify }: Props & {
     return false;
   }
 
-  async function pollUpdate(target: string) {
-    const deadline = Date.now() + 6 * 60 * 1000;
-    while (Date.now() < deadline) {
-      let st: Awaited<ReturnType<typeof api.updateStatus>> | null = null;
-      try {
-        st = await api.updateStatus();
-      } catch { /* 停服/重启期间请求失败，继续轮询 */ }
-      if (st) {
-        if (st.status === 'error') throw new Error(st.last_error || '更新失败');
-        if (st.status === 'done') {
-          const ver = st.updated_version || target;
-          setStage(`已更新到 v${ver}，正在刷新页面…`);
-          notify(`已更新到 v${ver}`, 'ok');
-          await waitForVersion(ver, 45);
-          location.reload();
-          return;
-        }
-        if (st.status === 'downloading' || st.status === 'installing') {
-          setStage(st.progress || '正在更新…');
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+  function fail(message: string) {
+    if (mountedRef.current) {
+      setStage('');
+      setApplying(false);
     }
-    throw new Error('更新超时，请稍后刷新页面确认版本');
+    notify(message, 'err');
   }
 
+  async function pollUpdate(target: string) {
+    if (pollingRef.current) return;
+    pollingRef.current = true;
+    try {
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (Date.now() < deadline) {
+        let st: Awaited<ReturnType<typeof api.updateStatus>> | null = null;
+        try {
+          st = await api.updateStatus();
+        } catch { /* 停服/重启期间请求失败，继续轮询 */ }
+        if (st) {
+          if (st.status === 'error') throw new Error(st.last_error || '更新失败');
+          if (st.status === 'done') {
+            const ver = st.updated_version || target;
+            if (mountedRef.current) setStage(`已更新到 v${ver}，正在刷新页面…`);
+            notify(`已更新到 v${ver}`, 'ok');
+            await waitForVersion(ver, 45);
+            location.reload();
+            return;
+          }
+          if (st.status === 'downloading' || st.status === 'installing') {
+            if (mountedRef.current) setStage(st.progress || '正在更新…');
+          } else if (st.status === 'idle') {
+            // 完成后状态可能已过期回落到 idle，用当前运行版本兜底确认。
+            try {
+              const data = await api.bootstrap();
+              if (data.version === target) {
+                if (mountedRef.current) setStage(`已更新到 v${target}，正在刷新页面…`);
+                notify(`已更新到 v${target}`, 'ok');
+                location.reload();
+                return;
+              }
+            } catch { /* 继续等 */ }
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+      throw new Error('更新超时，请稍后刷新页面确认版本');
+    } finally {
+      pollingRef.current = false;
+    }
+  }
+
+  // 重新打开 / 刷新页面时接上仍在后台进行的更新任务，恢复进度显示。
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const st = await api.updateStatus();
+        if (cancelled) return;
+        if (st.status === 'downloading' || st.status === 'installing') {
+          busyRef.current = true;
+          setApplying(true);
+          setStage(st.progress || '正在更新…');
+          void pollUpdate(st.version || update?.latest || '')
+            .catch((err) => fail(err instanceof Error ? err.message : '热更新失败'))
+            .finally(() => { busyRef.current = false; });
+        } else if (st.status === 'done' && st.updated_version
+                   && st.updated_version !== boot.version) {
+          // 离开页面期间更新已完成，但当前页面还是旧版本：刷新接上新版本。
+          setStage(`已更新到 v${st.updated_version}，正在刷新页面…`);
+          notify(`已更新到 v${st.updated_version}`, 'ok');
+          void waitForVersion(st.updated_version, 45).then(() => location.reload());
+        }
+      } catch { /* 服务重启中，忽略 */ }
+    })();
+    return () => { cancelled = true; };
+  }, [update?.latest, boot.version]);
+
   async function doHotUpdate() {
-    if (!update?.has_update || applying) return;
+    if (!update?.has_update || applying || busyRef.current) return;
+    busyRef.current = true;
     setApplying(true);
     setStage('正在启动更新…');
     try {
+      // 已有任务在跑时直接接上进度，而不是报「已有更新任务在进行中」。
+      const st = await api.updateStatus().catch(() => null);
+      if (st && (st.status === 'downloading' || st.status === 'installing')) {
+        setStage(st.progress || '正在更新…');
+        await pollUpdate(st.version || update.latest);
+        return;
+      }
       const res = await api.applyUpdate();
       if (!res.started) throw new Error(res.last_error || '更新启动失败');
       await pollUpdate(res.version || update.latest);
     } catch (err) {
-      setStage('');
-      setApplying(false);
-      notify(err instanceof Error ? err.message : '热更新失败', 'err');
+      const msg = err instanceof Error ? err.message : '热更新失败';
+      if (msg.includes('已有更新任务')) {
+        // 竞态：另一请求刚启动了任务，改为接入进度。
+        try {
+          await pollUpdate(update.latest);
+        } catch (err2) {
+          fail(err2 instanceof Error ? err2.message : '热更新失败');
+        }
+        return;
+      }
+      fail(msg);
+    } finally {
+      busyRef.current = false;
     }
   }
+
+  const pctMatch = stage.match(/(\d+)\s*%/);
+  const pct = pctMatch ? Math.min(100, Math.max(0, Number(pctMatch[1]))) : null;
 
   const pkg = update?.pkg;
   return (
@@ -1106,7 +1186,14 @@ export function AboutPage({ boot, update, checking, onCheck, notify }: Props & {
                           </span>
                         )}
                       </div>
-                      {stage && <div className="hint">{stage}</div>}
+                      {(applying || stage) && (
+                        <div className="update-progress" role="status" aria-live="polite">
+                          <div className="bar" data-indeterminate={pct === null ? '1' : '0'}>
+                            <i style={pct === null ? undefined : { width: `${pct}%` }} />
+                          </div>
+                          <span className="small">{stage || '正在更新…'}</span>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="stack">

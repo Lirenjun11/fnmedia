@@ -92,6 +92,26 @@ class HotUpdateTest(unittest.TestCase):
         import asyncio
         asyncio.run(run())
 
+    def test_status_does_not_fail_live_download(self):
+        """下载任务仍在跑时轮询 status 不能误判为「重启中断」。"""
+        class FakeTask:
+            def __init__(self, finished):
+                self._finished = finished
+            def done(self):
+                return self._finished
+
+        hotupdate._STATE.update(status="downloading",
+                                progress="正在下载安装包 20%…")
+        with patch.object(hotupdate, "_TASK", FakeTask(False)):
+            st = hotupdate.status()
+        self.assertEqual(st["status"], "downloading")
+        self.assertEqual(st["progress"], "正在下载安装包 20%…")
+
+        # 任务已消失（重启 / 异常取消）才判定中断。
+        with patch.object(hotupdate, "_TASK", None):
+            st = hotupdate.status()
+        self.assertEqual(st["status"], "error")
+
 
 class UpdateEndpointTest(unittest.TestCase):
     def setUp(self):
